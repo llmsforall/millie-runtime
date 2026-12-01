@@ -1,0 +1,34 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer X {uint x[];};
+layout(binding=3,std430) writeonly buffer Y {uint y[];};
+layout(binding=8,std140) uniform P {uint mode,count,groups,input_stride,output_stride;}p;
+shared float shared_score[1024];shared uint shared_id[1024];
+// Constant stage distances avoid dynamic register indexing. After selecting
+// the upper 512 entries, subsequent merge steps need only those entries.
+void exchange(inout float score[4],inout uint id[4],uint stage,uint d,uint item_count){uint lane=gl_LocalInvocationID.x;float next_score[4];uint next_id[4];
+  if(d>=32&&d<256){[[unroll]]for(uint j=0;j<item_count;j++){shared_score[lane+j*256]=score[j];shared_id[lane+j*256]=id[j];}barrier();}
+  [[unroll]]for(uint j=0;j<item_count;j++){float other;uint oi;if(d>=256){other=score[j^(d/256)];oi=id[j^(d/256)];}else if(d<32){other=subgroupShuffle(score[j],gl_SubgroupInvocationID^d);oi=subgroupShuffle(id[j],gl_SubgroupInvocationID^d);}else{other=shared_score[(lane+j*256)^d];oi=shared_id[(lane+j*256)^d];}
+   uint i=lane+j*256;bool high=((i&d)==0)==((i&stage)==0);bool other_higher=other>score[j]||(other==score[j]&&oi<id[j]),other_lower=other<score[j]||(other==score[j]&&oi>id[j]);bool swap_value=high?other_higher:other_lower;next_score[j]=swap_value?other:score[j];next_id[j]=swap_value?oi:id[j];}
+  if(d>=32&&d<256)barrier();[[unroll]]for(uint j=0;j<item_count;j++){score[j]=next_score[j];id[j]=next_id[j];}
+ }
+void main(){uint lane=gl_LocalInvocationID.x,g=gl_WorkGroupID.x,t=gl_WorkGroupID.y;float score[4];uint id[4];
+ [[unroll]]for(uint j=0;j<4;j++){uint i=lane+j*256,at;bool valid;if(p.mode==0){at=g*1024+i;valid=at<p.count;}else{uint source=g*2+(i>=512?1:0);at=source*512+(i<512?i:1023-i);valid=source<p.groups;}score[j]=valid?uintBitsToFloat(x[(t*p.input_stride+at)*2]):-1.0/0.0;id[j]=valid?x[(t*p.input_stride+at)*2+1]:0xffffffffu;}
+
+ if(p.mode==0){
+  exchange(score,id,2u,1u,4u);
+  exchange(score,id,4u,2u,4u); exchange(score,id,4u,1u,4u);
+  exchange(score,id,8u,4u,4u); exchange(score,id,8u,2u,4u); exchange(score,id,8u,1u,4u);
+  exchange(score,id,16u,8u,4u); exchange(score,id,16u,4u,4u); exchange(score,id,16u,2u,4u); exchange(score,id,16u,1u,4u);
+  exchange(score,id,32u,16u,4u); exchange(score,id,32u,8u,4u); exchange(score,id,32u,4u,4u); exchange(score,id,32u,2u,4u); exchange(score,id,32u,1u,4u);
+  exchange(score,id,64u,32u,4u); exchange(score,id,64u,16u,4u); exchange(score,id,64u,8u,4u); exchange(score,id,64u,4u,4u); exchange(score,id,64u,2u,4u); exchange(score,id,64u,1u,4u);
+  exchange(score,id,128u,64u,4u); exchange(score,id,128u,32u,4u); exchange(score,id,128u,16u,4u); exchange(score,id,128u,8u,4u); exchange(score,id,128u,4u,4u); exchange(score,id,128u,2u,4u); exchange(score,id,128u,1u,4u);
+  exchange(score,id,256u,128u,4u); exchange(score,id,256u,64u,4u); exchange(score,id,256u,32u,4u); exchange(score,id,256u,16u,4u); exchange(score,id,256u,8u,4u); exchange(score,id,256u,4u,4u); exchange(score,id,256u,2u,4u); exchange(score,id,256u,1u,4u);
+  exchange(score,id,512u,256u,4u); exchange(score,id,512u,128u,4u); exchange(score,id,512u,64u,4u); exchange(score,id,512u,32u,4u); exchange(score,id,512u,16u,4u); exchange(score,id,512u,8u,4u); exchange(score,id,512u,4u,4u); exchange(score,id,512u,2u,4u); exchange(score,id,512u,1u,4u);
+ }
+  exchange(score,id,1024u,512u,2u); exchange(score,id,1024u,256u,2u); exchange(score,id,1024u,128u,2u); exchange(score,id,1024u,64u,2u); exchange(score,id,1024u,32u,2u); exchange(score,id,1024u,16u,2u); exchange(score,id,1024u,8u,2u); exchange(score,id,1024u,4u,2u); exchange(score,id,1024u,2u,2u); exchange(score,id,1024u,1u,2u);
+
+ [[unroll]]for(uint j=0;j<2;j++){uint i=lane+j*256;y[(t*p.output_stride+g*512+i)*2]=floatBitsToUint(score[j]);y[(t*p.output_stride+g*512+i)*2+1]=id[j];}
+}

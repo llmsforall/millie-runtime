@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer X {uint x[];};
+layout(binding=3,std430) writeonly buffer Y {uint y[];};
+layout(binding=8,std140) uniform P {uint context,tokens;}p;
+uint byte_at(uint i){return (x[i/4]>>((i%4)*8))&255u;}
+void main(){uint head=gl_WorkGroupID.y;
+ for(uint i=gl_GlobalInvocationID.x;i<p.tokens*128;i+=gl_NumWorkGroups.x*128){
+  uint token=i/128,pair=i%128,base=(head*p.context+token)*272+(pair/16)*34;
+  float scale=unpackHalf2x16(byte_at(base)|(byte_at(base+1)<<8)).x;
+  int a=int(byte_at(base+2+(pair%16)*2)),b=int(byte_at(base+3+(pair%16)*2));
+  if(a>=128)a-=256;if(b>=128)b-=256;
+  y[head*p.tokens*128+i]=packHalf2x16(vec2(a,b)*scale);
+ }
+}

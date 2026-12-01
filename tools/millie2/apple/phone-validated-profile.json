@@ -1,0 +1,24 @@
+{
+  "source": "iPhone Q3 release profile with 16/4 expert lanes, packed u16 decode loads, overlapped up/down expert reads and parallel PLE reads.",
+  "environment": {
+    "BENCH_DIRECT_SLAB": "1",
+    "BENCH_COALESCE_EVAL": "1",
+    "BENCH_TIGHT_ROUTER": "1",
+    "Q3_GPU_HC": "1",
+    "Q3_GPU_PLE_COMPILED": "1",
+    "Q3_GPU_FUSED_OPS": "7",
+    "Q3_GPU_CONV_ROUNDED": "1",
+    "Q3_GPU_RESIDUAL_FMA": "1",
+    "Q3_GPU_ROPE": "1",
+    "Q3_CHUNK_GDN_PREFILL": "1",
+    "Q3_EXPERT_UP_LANES": "16",
+    "Q3_EXPERT_DOWN_LANES": "4",
+    "Q3_EXPERT_U16_DECODE": "1",
+    "Q3_SPLIT_SLAB_READS": "1",
+    "BENCH_PARALLEL_PLE": "1",
+    "Q3_OVERLAP_DOWN_READS": "1"
+  },
+  "prefill_chunk": 512,
+  "hot": 32,
+  "bias": 1.5
+}

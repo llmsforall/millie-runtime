@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer K {uint keys[];};
+layout(binding=1,std430) readonly buffer V {uint values[];};
+layout(binding=2,std430) readonly buffer I {uint ids[];};
+layout(binding=3,std430) writeonly buffer Kout {uint packed_keys[];};
+layout(binding=4,std430) writeonly buffer Vout {uint packed_values[];};
+layout(binding=8,std140) uniform Params {uint first_length,context,pitch;} p;
+
+void main(){
+ uint row=gl_WorkGroupID.z,head=gl_WorkGroupID.y,len=p.first_length+row;
+ uint slot=gl_WorkGroupID.x*4+gl_LocalInvocationID.x/32;
+ uint selected=len>2048?2048+len%4:len;
+ if(slot>=selected)return;
+ uint token=len>2048?ids[row*2051+slot]:slot;
+ uint source=(head*p.context+token)*68,dst=((row*2+head)*p.pitch+slot)*68;
+ for(uint word=gl_LocalInvocationID.x%32;word<68;word+=32){
+  packed_keys[dst+word]=keys[source+word];
+  packed_values[dst+word]=values[source+word];
+ }
+}

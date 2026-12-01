@@ -1,0 +1,25 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer X {uint x[];};
+layout(binding=3,std430) writeonly buffer Y {uint y[];};
+layout(binding=8,std140) uniform P {uint size,stride,stage,groups;}p;
+shared float scores[4],seconds[4];shared uint indices[4],invalids[4];
+void main(){
+ uint lane=gl_LocalInvocationID.x,token=gl_WorkGroupID.y,group=gl_WorkGroupID.x;
+ float best=-1.0/0.0,second=-1.0/0.0;uint index=0xffffffffu,invalid=0;
+ uint first=p.stage==0?group*1024:0,end=p.stage==0?min(first+1024,p.size):p.size;
+ for(uint i=first+lane;i<end;i+=128){
+  float value;uint candidate;
+  if(p.stage==0){value=uintBitsToFloat(x[token*p.stride+i]);candidate=i;if(isnan(value)||isinf(value))invalid=1;}
+  else{uint at=token*p.stride+i*4;value=uintBitsToFloat(x[at]);candidate=x[at+1];invalid|=x[at+2];}
+  if(value>best||(value==best&&candidate<index)){second=max(second,best);best=value;index=candidate;}else second=max(second,value);
+  if(p.stage!=0)second=max(second,uintBitsToFloat(x[token*p.stride+i*4+3]));
+ }
+ float maximum=subgroupMax(best);uint selected=subgroupMin(best==maximum?index:0xffffffffu),bad=subgroupOr(invalid);
+ float runnerup=subgroupMax(max(second,index==selected?-1.0/0.0:best));
+ if(gl_SubgroupInvocationID==0){seconds[gl_SubgroupID]=runnerup;scores[gl_SubgroupID]=maximum;indices[gl_SubgroupID]=selected;invalids[gl_SubgroupID]=bad;}barrier();
+ if(lane==0){second=seconds[0];best=scores[0];index=indices[0];invalid=invalids[0];for(uint j=1;j<4;j++){if(scores[j]>best||(scores[j]==best&&indices[j]<index)){second=max(second,best);best=scores[j];index=indices[j];}else second=max(second,scores[j]);second=max(second,seconds[j]);invalid|=invalids[j];}
+  uint at=(token*p.groups+group)*4;y[at]=floatBitsToUint(best);y[at+1]=index;y[at+2]=invalid;y[at+3]=floatBitsToUint(second);
+ }
+}

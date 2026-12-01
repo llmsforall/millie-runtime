@@ -1,0 +1,24 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer Q {float q[];};
+layout(binding=1,std430) readonly buffer K {uint keys[];};
+layout(binding=3,std430) writeonly buffer Out {float result[];};
+layout(binding=4,std430) readonly buffer I {uint ids[];};
+layout(binding=8,std140) uniform P {uint first_length,context,stride,parts,gathered;}p;
+shared float16_t qa[16*136],hi[128*24];shared float scores[16*16];
+uint kb(uint at){return (keys[at/4]>>((at%4)*8))&255u;}
+float kval(uint base,uint j){uint at=base+(j/32)*34;float d=unpackHalf2x16(kb(at)|(kb(at+1)<<8)).x;int v=int(kb(at+2+j%32));if(v>=128)v-=256;return float(v)*d;}
+// Query and reconstructed Q8 keys use FP16 operands before FP32 accumulation.
+void main(){uint lane=gl_LocalInvocationID.x,part=gl_WorkGroupID.x,kvhead=gl_WorkGroupID.y,t=gl_WorkGroupID.z,len=p.first_length+t,count=len>2048?2048+len%4:len;
+ coopmat<float16_t,gl_ScopeWorkgroup,16,128,gl_MatrixUseA> a;
+ coopmat<float16_t,gl_ScopeWorkgroup,128,16,gl_MatrixUseB> b;
+ coopmat<float,gl_ScopeWorkgroup,16,16,gl_MatrixUseAccumulator> acc=coopmat<float,gl_ScopeWorkgroup,16,16,gl_MatrixUseAccumulator>(0);
+ for(uint k=0;k<256;k+=128){for(uint i=lane;i<16*128;i+=64){uint head=i/128,col=i%128;float value=head<12?q[(t*24+kvhead*12+head)*256+k+col]:0;qa[head*136+col]=float16_t(value);}
+ for(uint i=lane;i<128*16;i+=64){uint at=part*16+i%16,col=k+i/16;float value=0;if(at<count){uint token=p.gathered!=0?at:(len>2048?ids[t*2051+at]:at);value=kval((((p.gathered!=0?t*2:0)+kvhead)*p.context+token)*272,col);}hi[(i/16)*24+i%16]=float16_t(value);}barrier();
+ coopMatLoad(a,qa,0,136,gl_CooperativeMatrixLayoutRowMajor);coopMatLoad(b,hi,0,24,gl_CooperativeMatrixLayoutRowMajor);acc=coopMatMulAdd(a,b,acc);barrier();}
+ coopMatStore(acc,scores,0,16,gl_CooperativeMatrixLayoutRowMajor);barrier();for(uint i=lane;i<12*16;i+=64){uint at=part*16+i%16;if(at<p.stride)result[(t*24+kvhead*12+i/16)*p.stride+at]=at<count?scores[i]/16.0:-1.0/0.0;}
+}

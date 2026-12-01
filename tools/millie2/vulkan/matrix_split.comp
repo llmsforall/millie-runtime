@@ -1,0 +1,34 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+struct Block {uint16_t words[145];};
+layout(binding=0,std430) readonly buffer W {Block w[];};
+layout(binding=1,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint rows,cols,tokens,raw;}p;
+layout(buffer_reference,std430,buffer_reference_align=2) buffer QBlock {Block b;};
+layout(buffer_reference,std430,buffer_reference_align=4) buffer FBlock {float v;};
+bfloat16_t weight_value(const in QBlock block,const in uint blockCoords[2],const in uint coord[2]){uint col=coord[1],g=col/16,at=2+g;int q=int((uint(block.b.words[at/2])>>((at%2)*8))&255u);if(q>=128)q-=256;float d=unpackHalf2x16(uint(block.b.words[0])).x,scale=hf(d*float(q));uint code_at=34+col/2,code=(uint(block.b.words[code_at/2])>>((code_at%2)*8+(col%2)*4))&15u;return bfloat16_t(bf((float(code)-7.5)*scale));}
+bfloat16_t input_value(const in FBlock block,const in uint blockCoords[2],const in uint coord[2]){return bfloat16_t(block.v);}
+float round_output(const in uint row,const in uint col,const in float value){return p.raw>1?value:bf(value);}
+void main(){uint row=gl_WorkGroupID.x*32,token=gl_WorkGroupID.y*128;
+ tensorLayoutNV<2> la=createTensorLayoutNV(2),lb=createTensorLayoutNV(2),ld=createTensorLayoutNV(2);
+ la=setTensorLayoutBlockSizeNV(la,1,512);la=setTensorLayoutDimensionNV(la,p.rows,p.cols);la=setTensorLayoutStrideNV(la,p.cols/512,1);
+ lb=setTensorLayoutDimensionNV(lb,p.tokens,p.cols);lb=setTensorLayoutStrideNV(lb,p.cols,1);
+ ld=setTensorLayoutDimensionNV(ld,p.tokens,p.rows);ld=setTensorLayoutStrideNV(ld,p.rows,1);
+ tensorViewNV<2,false,1,0> transpose=createTensorViewNV(2,false,1,0);
+ coopmat<bfloat16_t,gl_ScopeWorkgroup,32,128,gl_MatrixUseA> a;
+ coopmat<bfloat16_t,gl_ScopeWorkgroup,128,128,gl_MatrixUseB> b;
+ coopmat<float,gl_ScopeWorkgroup,32,128,gl_MatrixUseAccumulator> accum=coopmat<float,gl_ScopeWorkgroup,32,128,gl_MatrixUseAccumulator>(0);
+ uint splits=max(p.raw,1u),chunk=((p.cols+splits*512-1)/(splits*512))*512;for(uint block=gl_WorkGroupID.z*chunk;block<min(p.cols,(gl_WorkGroupID.z+1)*chunk);block+=512){[[unroll]]for(uint part=0;part<4;part++){uint k=block+part*128;coopMatLoadTensorNV(a,w,0,sliceTensorLayoutNV(la,row,32,k,128),weight_value);coopMatLoadTensorNV(b,x,0,sliceTensorLayoutNV(lb,token,128,k,128),transpose,input_value);accum=coopMatMulAdd(a,b,accum);}}
+ coopMatPerElementNV(accum,accum,round_output);coopMatStoreTensorNV(accum,y,gl_WorkGroupID.z*p.rows*p.tokens,sliceTensorLayoutNV(ld,token,128,row,32),transpose);
+}

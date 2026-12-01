@@ -1,0 +1,30 @@
+{
+  "name": "mac_q3_prefill_tensor",
+  "input_names": [
+    "w0",
+    "w1",
+    "w2",
+    "w3",
+    "w4",
+    "w5",
+    "w6",
+    "w7",
+    "w8",
+    "w9",
+    "w10",
+    "w11",
+    "w12",
+    "w13",
+    "w14",
+    "w15",
+    "x",
+    "mapping",
+    "counts",
+    "offsets"
+  ],
+  "output_names": [
+    "out"
+  ],
+  "header": "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\ninline float scale_at(device const uchar* p, uint j) {\n        half d = as_type<half>(ushort(uint(p[0]) | (uint(p[1]) << 8)));\n        return float(half(float(d) * float(char(p[2+j]))));\n    }",
+  "source": "\nuint tid=thread_position_in_threadgroup.x;\nuint row0=threadgroup_position_in_grid.x*RM;\nuint token0=threadgroup_position_in_grid.y*BN;\nuint e=threadgroup_position_in_grid.z;\nif(token0>=uint(counts[e]))return;\ndevice const uchar* weights=w0;\nif(e==1)weights=w1;\nif(e==2)weights=w2;\nif(e==3)weights=w3;\nif(e==4)weights=w4;\nif(e==5)weights=w5;\nif(e==6)weights=w6;\nif(e==7)weights=w7;\nif(e==8)weights=w8;\nif(e==9)weights=w9;\nif(e==10)weights=w10;\nif(e==11)weights=w11;\nif(e==12)weights=w12;\nif(e==13)weights=w13;\nif(e==14)weights=w14;\nif(e==15)weights=w15;\n\n\nthreadgroup half a[BN*BK];\nthreadgroup half b[RM*BK];\nthreadgroup float result[BN*RM];\nauto tA=tensor<threadgroup half,dextents<int32_t,2>,tensor_inline>(a,dextents<int32_t,2>(BK,BN));\nauto tB=tensor<threadgroup half,dextents<int32_t,2>,tensor_inline>(b,dextents<int32_t,2>(BK,RM));\nmpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(BN,RM,BK,false,true,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),execution_simdgroups<NT/32>> mm;\nauto accum=mm.template get_destination_cooperative_tensor<decltype(tA),decltype(tB),float>();\nfor(uint base=0;base<K;base+=BK){\n for(uint j=tid;j<BN*BK;j+=NT){\n  uint t=j/BK,k=j%BK;\n  uint index=token0+t<uint(counts[e])?uint(mapping[e*N+token0+t]):0;\n  uint input=(SPLIT?uint(offsets[e])+token0+t:index/10)*K+base+k;\n  a[j]=token0+t<uint(counts[e])?half(x[input]):half(0);\n }\n for(uint j=tid;j<RM*(BK/8);j+=NT){\n  uint row=j/(BK/8),k=base+(j%(BK/8))*8;\n  uint group=(row0+row)*(K/128)+k/128;\n  device const uchar* s=weights+(group/32)*1570;\n  device const uchar* p=s+34+(group%32)*48+(k%128)/8*3;\n  uint word=uint(p[0])|(uint(p[1])<<8)|(uint(p[2])<<16);\n  half scale=half(scale_at(s,group%32));\n  #pragma unroll\n  for(uint z=0;z<8;z++){\n   uint code=(word>>(3*z))&7;\n   int nibble=int((2234585944u>>(4*code))&15u);\n   int value=code<4?-nibble:nibble;\n   b[row*BK+(j%(BK/8))*8+z]=half(value)*scale;\n  }\n }\n threadgroup_barrier(mem_flags::mem_threadgroup);\n mm.run(tA,tB,accum);\n threadgroup_barrier(mem_flags::mem_threadgroup);\n}\nauto tC=tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(result,dextents<int32_t,2>(RM,BN));\naccum.store(tC);\nthreadgroup_barrier(mem_flags::mem_threadgroup);\nfor(uint j=tid;j<BN*RM;j+=NT){\n uint t=j/RM,row=j%RM;\n if(token0+t<uint(counts[e])){\n  uint index=uint(offsets[e])+token0+t;\n  out[index*M+row0+row]=result[j];\n }\n}\n"
+}

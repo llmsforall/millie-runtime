@@ -1,0 +1,17 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=1,std430) buffer Tail {float tail[];};
+layout(binding=2,std430) readonly buffer Keys {uint keys[];};
+layout(binding=3,std430) buffer Y {uint y[];};
+layout(binding=8,std140) uniform P {uint op;uint position;uint blocks;uint count;uint distance;uint stage;}p;
+float index_value(uint i){return uintBitsToFloat((keys[i/2u] >> (16u*(i%2u))) << 16u);}
+void main(){uint i=gl_GlobalInvocationID.x;
+ if(p.op==4){if(i<64)y[p.position*64+i]=(floatBitsToUint(x[i*2])>>16u)|(floatBitsToUint(x[i*2+1])&0xffff0000u);return;}
+ if(p.op==0){if(i>=128)return;tail[(p.position%4)*128+i]=x[512+i];}
+ if(p.op==1){if(i>=128)return;float s=0;for(uint t=0;t<4;t++)s+=tail[t*128+i];y[i]=floatBitsToUint(bf(s*.25));}
+ if(p.op==2){if(i>=p.count)return;float score=-1.0/0.0;if(i<p.blocks){score=0;for(uint h=0;h<4;h++){float a=0,b=0;for(uint j=0;j<64;j++){a=fma(x[h*128+j],index_value(i*128+j),a);b=fma(x[h*128+64+j],index_value(i*128+64+j),b);}score+=max(a+b,0);}score/=sqrt(128.0);}y[i*2]=floatBitsToUint(score);y[i*2+1]=i;}
+ if(p.op==3){if(i>=p.count)return;uint j=i^p.distance;if(i>=j)return;float a=uintBitsToFloat(y[i*2]),b=uintBitsToFloat(y[j*2]);uint ia=y[i*2+1],ib=y[j*2+1];bool less=a<b||(a==b&&ia>ib);bool greater=a>b||(a==b&&ia<ib);if(((i&p.stage)==0&&less)||((i&p.stage)!=0&&greater)){y[i*2]=floatBitsToUint(b);y[i*2+1]=ib;y[j*2]=floatBitsToUint(a);y[j*2+1]=ia;}}
+}

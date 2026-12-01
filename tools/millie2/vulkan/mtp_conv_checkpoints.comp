@@ -1,0 +1,7 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer X {uint combined[];};
+layout(binding=1,std430) readonly buffer H {uint history[];};
+layout(binding=3,std430) writeonly buffer Y {uint snapshots[];};
+layout(binding=8,std140) uniform P {uint tokens;}p;
+void main(){uint col=gl_GlobalInvocationID.x,row=gl_WorkGroupID.y;if(col>=10240||row>=p.tokens*3)return;int token=int(row/3)+int(row%3)-2;snapshots[row*10240+col]=token<0?history[uint(token+3)*10240+col]:combined[uint(token)*16512+col];}

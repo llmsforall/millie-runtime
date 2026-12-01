@@ -1,0 +1,17 @@
+#version 450
+// Reuse each decoded weight across tokens while preserving the scalar
+// 128-lane accumulation and subgroup reduction order for each token.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint TOKENS=5;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=1,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint rows,cols;}p;
+shared float partial[4*TOKENS];
+void main(){uint first=gl_WorkGroupID.y*TOKENS,row=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;if(row>=p.rows)return;float sums[TOKENS];for(uint t=0;t<TOKENS;t++)sums[t]=0;
+ for(uint g=lane;g<p.cols/16;g+=128)for(uint j=0;j<16;j++){uint col=(g/128)*2048+j*128+g%128,at=row*p.cols+col;float value=uintBitsToFloat(((w[at/2]>>((at%2)*16))&65535u)<<16);for(uint t=0;t<TOKENS;t++)sums[t]+=value*x[(first+t)*p.cols+col];}
+ for(uint t=0;t<TOKENS;t++){float sum=subgroupAdd(sums[t]);if(gl_SubgroupInvocationID==0)partial[t*4+gl_SubgroupID]=sum;}barrier();
+ if(lane==0)for(uint t=0;t<TOKENS;t++){float sum=partial[t*4]+partial[t*4+1]+partial[t*4+2]+partial[t*4+3];float v=bf(bf(sum)/4);uint at=row<320?(row%16)*32+row/16:512+row-320;y[(first+t)*544+at]=row<320?bf(v*bf(sigmoid(v))):bf(2*bf(sigmoid(v)));}}

@@ -1,0 +1,25 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Q {float query[];};
+layout(binding=1,std430) readonly buffer K {uint keys[];};
+layout(binding=2,std430) writeonly buffer Out {float scores[];};
+layout(binding=8,std140) uniform Params {uint blocks,rows;} p;
+float index_value(uint coordinate) {
+ uint pair = keys[coordinate / 2u];
+ return uintBitsToFloat((pair >> (16u * (coordinate % 2u))) << 16u);
+}
+void main(){
+ uint b=gl_GlobalInvocationID.x,r=gl_WorkGroupID.y;
+ if(b>=p.blocks)return;
+ float score=0;
+ for(uint h=0;h<4;h++){
+  uint base=(r*4u+h)*128u;
+  float lo=0,hi=0;
+  for(uint j=0;j<64;j++){
+   lo=fma(query[base+j],index_value(b*128u+j),lo);
+   hi=fma(query[base+64u+j],index_value(b*128u+64u+j),hi);
+  }
+  score+=max(lo+hi,0);
+ }
+ scores[r*p.blocks+b]=score/sqrt(128.0);
+}

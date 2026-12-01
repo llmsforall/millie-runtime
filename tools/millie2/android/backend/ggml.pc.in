@@ -1,0 +1,9 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: ggml
+Description: GGML tensor library with the Millie Hexagon backend
+Version: @GGML_VERSION@
+Libs: -L${libdir} -lggml
+Cflags: -I${includedir}

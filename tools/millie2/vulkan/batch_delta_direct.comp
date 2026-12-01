@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=1,std430) readonly buffer W {float w[];};
+layout(binding=2,std430) readonly buffer H {float history[];};
+layout(binding=3,std430) writeonly buffer C {float conv[];};
+layout(binding=4,std430) writeonly buffer N {float normalized[];};
+layout(binding=5,std430) writeonly buffer G {float gb[];};
+layout(binding=6,std430) readonly buffer A {float alog[];};
+layout(binding=7,std430) readonly buffer B {float bias[];};
+layout(binding=8,std140) uniform P {uint mode,tokens;}p;
+// Read the projection stride directly. History is read-only until a separate
+// dispatch commits the last three tokens after convolution has completed.
+float convolve(uint i,uint token){float s=0;for(uint j=0;j<4;j++){int at=int(token)+int(j)-3;float v=at<0?history[uint(at+3)*10240+i]:x[uint(at)*16512+i];s+=bf(v*w[i*4+j]);}s=bf(s);float v=bf(s*bf(sigmoid(s)));conv[token*10240+i]=v;return v;}
+void main(){uint group=gl_WorkGroupID.x,lane=gl_SubgroupInvocationID,t=gl_GlobalInvocationID.y;
+ if(p.mode==1){uint i=gl_GlobalInvocationID.x;if(i<10240)conv[t*10240+i]=x[(p.tokens-3+t)*16512+i];return;}
+ if(group<8){uint head=group*4+gl_SubgroupID;float values[4],ss=0;for(uint j=0;j<4;j++){values[j]=convolve(head*128+lane+j*32,t);ss+=values[j]*values[j];}float inv=inversesqrt(subgroupAdd(ss)+1e-6);if(head<16)inv/=sqrt(128.0);for(uint j=0;j<4;j++)normalized[t*4096+head*128+lane+j*32]=values[j]*inv;}
+ else if(group<56)convolve(4096+(group-8)*128+gl_LocalInvocationID.x,t);
+ else {uint i=gl_LocalInvocationID.x;if(i>=48)return;float z=x[t*16512+16384+i]+bias[i],sp=max(z,0)+log(1+exp(-abs(z)));gb[t*96+i]=exp(-exp(alog[i])*sp);gb[t*96+48+i]=sigmoid(x[t*16512+16448+i]);}
+}

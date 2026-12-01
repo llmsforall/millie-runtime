@@ -1,0 +1,14 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=8,std140) uniform P {uint count;uint top;uint stride;uint input_size;}p;
+layout(binding=4,std430) readonly buffer Input {float x[];};
+layout(binding=5,std430) writeonly buffer Half {float half_input[];};
+#include "route.glsl"
+// Routing and input conversion read independent inputs for the same token.
+void main(){
+ if(gl_WorkGroupID.x!=0){uint i=(gl_WorkGroupID.x-1)*128+gl_LocalInvocationID.x;if(i<p.input_size)half_input[i]=hf(x[i]);return;}
+ if(gl_SubgroupID==0)route_token(0);
+}

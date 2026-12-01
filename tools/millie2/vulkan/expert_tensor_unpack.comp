@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "math.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=4,std430) readonly buffer S {uint sorted[];};
+layout(binding=3,std430) writeonly buffer Y {uint y[];};
+layout(binding=8,std140) uniform P {uint rows,cols,stride,split,kind,experts,tile_size,encoding;}p;
+shared uint decoded[2048];
+uint byte_at(uint i){return(w[i/4]>>((i%4)*8))&255u;}
+uint word_at(uint i){uint shift=(i%4)*8;return shift==0?w[i/4]:(w[i/4]>>shift)|(w[i/4+1]<<(32-shift));}
+#include "q3_weights.glsl"
+void main(){uint group=gl_GlobalInvocationID.x/4,word=gl_GlobalInvocationID.x%4,expert=gl_WorkGroupID.y;
+ if(group>=p.rows*(p.cols/128)||sorted[expert*(p.kind+1)]<4)return;
+ if(p.encoding==2){
+  uint superblock=expert*p.stride+(group/32)*1570,codes=superblock+34+(group%32)*48;
+  float scale=q3_scale(superblock,group%32);
+  for(uint j=0;j<16;j++){
+   uint index=word*32+j*2;
+   decoded[gl_LocalInvocationID.x*16+j]=packHalf2x16(vec2(q3_weight(codes,index,scale),q3_weight(codes,index+1,scale)));
+  }
+ }else{
+ uint super=expert*p.stride+(group/32)*802,code=super+34+(group%32)*24;
+ uint mask=word_at(code+word*4),prefix=subgroupExclusiveAdd(bitCount(mask)),rank=prefix-subgroupShuffle(prefix,gl_SubgroupInvocationID&~3u);
+ uint lo=word_at(code+16),hi=word_at(code+20);float d=unpackHalf2x16(byte_at(super)|(byte_at(super+1)<<8)).x;
+ int q=int(byte_at(super+2+group%32));if(q>=128)q-=256;float scale=hf(d*float(q));
+ for(uint j=0;j<16;j++){vec2 v;for(uint t=0;t<2;t++){bool nonzero=((mask>>(2*j+t))&1u)!=0;uint sign=(rank<32?lo>>rank:hi>>(rank-32))&1u;v[t]=nonzero?(sign!=0?scale:-scale):0;rank+=nonzero?1:0;}
+ decoded[gl_LocalInvocationID.x*16+j]=packHalf2x16(v);}
+ }
+ barrier();for(uint i=gl_LocalInvocationID.x;i<2048;i+=128)y[expert*p.rows*p.cols/2+gl_WorkGroupID.x*2048+i]=decoded[i];
+}

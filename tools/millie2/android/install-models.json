@@ -1,0 +1,26 @@
+{
+  "q3": {
+    "filename": "Millie-2-Q3.gguf",
+    "prepack_bytes": 47185920000,
+    "download_sha256": {
+      "model.gguf": "d118fb9305bb2df61731511452f3977bf3af1f7ceb4c533df55bf066aa65d2cd",
+      "manifest.json": "39bc95043f174a5fd4ad9cefd711a36de6a75c85d77372cb0fc646ffd89d8545",
+      "mtp/manifest.json": "5a75cbc7f416de307bdf7f1c40a2cc458e1ec205ef1686681e74c269ba1df67c",
+      "mtp/weights.bin": "8526b1e0bb2a37b3fb9a81191147f286d55b9afd99d8493ffc5e962d987286f9"
+    },
+    "prepack_sha256": "bded09d7049621e3b7ff307824d62cd531a892f44ecb1f0a2cca89d313a420c0",
+    "compact_sha256": "0098b2535564fd45147fd7f1e9a6ad9464261ac2d34d65eb5830e0fa5cd241b0"
+  },
+  "ternary": {
+    "filename": "Millie-2-Ternary.gguf",
+    "prepack_bytes": 33973862400,
+    "download_sha256": {
+      "model.gguf": "1443c0b954df06e3ae77f13c38f34e32a7533448c1cfc7ee97ce63ee7d055377",
+      "manifest.json": "1a6e8b060a6ac882e07a4ba985efc258f09c5129f59f8597562bdb9da8d8b6d0",
+      "mtp/manifest.json": "d15ccdc117d202c89a496e2bd52cec8b5d9c1034c172290535ecbb20ed896e04",
+      "mtp/weights.bin": "6416b1178fea42f3c2fb5f93025999e690843a50ab13cda74624bd251e490ea1"
+    },
+    "prepack_sha256": "ee1343060ad3593698da4c05b89cde859930184bb4048240ec1b9dfdaea9ed05",
+    "compact_sha256": "294786d7e7fbb46058bed9e9a5fa99f0af51e7268827e8ac2858fbfefba1e936"
+  }
+}

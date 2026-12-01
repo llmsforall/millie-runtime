@@ -1,0 +1,31 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint specialized_rows=0;
+layout(constant_id=1) const uint specialized_cols=0;
+layout(binding=0,std430) readonly buffer W {float16_t w[];};
+layout(binding=1,std430) readonly buffer X {float16_t x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=4,std430) readonly buffer S {uint sorted[];};
+layout(binding=5,std430) readonly buffer Plan {uint plan[];};
+layout(binding=8,std140) uniform P {uint rows,cols,stride,split,kind,experts;}p;
+shared float16_t output_values[32*128];
+// Tokens form matrix rows; output channels form columns.
+// Small token tiles limit padding when routing unevenly across experts.
+void main(){uint rows=specialized_rows!=0?specialized_rows:p.rows,cols=specialized_cols!=0?specialized_cols:p.cols;uint row=gl_WorkGroupID.x*128,tile=gl_WorkGroupID.y,expert=plan[12+tile]&511u,chunk=(plan[12+tile]>>9)*32,count=sorted[expert*(p.kind+1)];
+ tensorLayoutNV<2,gl_CooperativeMatrixClampModeConstantNV> la=createTensorLayoutNV(2,gl_CooperativeMatrixClampModeConstantNV),lb=createTensorLayoutNV(2,gl_CooperativeMatrixClampModeConstantNV);
+ la=setTensorLayoutDimensionNV(la,plan[1]*32,cols);la=setTensorLayoutStrideNV(la,cols,1);
+ lb=setTensorLayoutDimensionNV(lb,512*rows,cols);lb=setTensorLayoutStrideNV(lb,cols,1);
+ tensorViewNV<2,false,1,0> transpose=createTensorViewNV(2,false,1,0);
+ coopmat<float16_t,gl_ScopeWorkgroup,32,128,gl_MatrixUseA> a;
+ coopmat<float16_t,gl_ScopeWorkgroup,128,128,gl_MatrixUseB> b;
+ coopmat<float,gl_ScopeWorkgroup,32,128,gl_MatrixUseAccumulator> accum=coopmat<float,gl_ScopeWorkgroup,32,128,gl_MatrixUseAccumulator>(0);
+ [[unroll]]for(uint k=0;k<cols;k+=128){coopMatLoadTensorNV(a,x,0,sliceTensorLayoutNV(la,tile*32,32,k,128));coopMatLoadTensorNV(b,w,0,sliceTensorLayoutNV(lb,expert*rows+row,128,k,128),transpose);accum=coopMatMulAdd(a,b,accum);}
+ coopmat<float16_t,gl_ScopeWorkgroup,32,128,gl_MatrixUseAccumulator> rounded=coopmat<float16_t,gl_ScopeWorkgroup,32,128,gl_MatrixUseAccumulator>(accum);
+ coopMatStore(rounded,output_values,0,128,gl_CooperativeMatrixLayoutRowMajor);barrier();for(uint i=gl_LocalInvocationID.x;i<32*128;i+=128){uint token=chunk+i/128;if(token<count){uint slot=sorted[expert*(p.kind+1)+1+token];y[slot*rows+row+i%128]=output_values[i];}}
+}

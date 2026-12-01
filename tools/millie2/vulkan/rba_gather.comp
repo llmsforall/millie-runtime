@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer K {uvec4 keys[];};
+layout(binding=1,std430) readonly buffer V {uvec4 vals[];};
+layout(binding=2,std430) readonly buffer Plan {uint plan[];};
+layout(binding=3,std430) readonly buffer Bank {uvec4 bank[];};
+layout(binding=4,std430) writeonly buffer Ko {uvec4 outk[];};
+layout(binding=5,std430) writeonly buffer Vo {uvec4 outv[];};
+layout(binding=8,std140) uniform P {uint context,start,selected,row,pitch;} p;
+void main(){
+ uint index=gl_WorkGroupID.x*4u+gl_LocalInvocationID.x/32u,word=gl_LocalInvocationID.x%32u,head=gl_WorkGroupID.y;
+ if(index>=p.selected||word>=17u)return;
+ uint tag=plan[p.start+index],dst=((p.row*2u+head)*p.pitch+index)*17u+word;
+ if((tag&0x80000000u)!=0u){
+  uint src=(head*p.context+(tag&0x7fffffffu))*17u+word;
+  outk[dst]=keys[src];outv[dst]=vals[src];
+ }else{
+  uint src=(tag/4u*272u)+(head*4u+tag%4u)*17u+word;
+  outk[dst]=bank[src];outv[dst]=bank[src+136u];
+ }
+}

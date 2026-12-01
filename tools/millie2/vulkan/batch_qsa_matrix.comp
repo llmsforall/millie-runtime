@@ -1,0 +1,25 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Q {float q[];};
+layout(binding=2,std430) readonly buffer K {bfloat16_t keys[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint tokens,blocks;}p;
+layout(buffer_reference,std430,buffer_reference_align=4) buffer F {float value;};
+bfloat16_t value(const in F block,const in uint blockCoords[2],const in uint coord[2]){return bfloat16_t(block.value);}
+void main(){uint query=gl_WorkGroupID.x*32,key=gl_WorkGroupID.y*64;
+ tensorLayoutNV<2,gl_CooperativeMatrixClampModeConstantNV> la=createTensorLayoutNV(2,gl_CooperativeMatrixClampModeConstantNV),lb=createTensorLayoutNV(2,gl_CooperativeMatrixClampModeConstantNV),ld=createTensorLayoutNV(2,gl_CooperativeMatrixClampModeConstantNV);
+ la=setTensorLayoutDimensionNV(la,p.tokens*4,128);la=setTensorLayoutStrideNV(la,128,1);
+ lb=setTensorLayoutDimensionNV(lb,p.blocks,128);lb=setTensorLayoutStrideNV(lb,128,1);
+ ld=setTensorLayoutDimensionNV(ld,p.tokens*4,p.blocks);ld=setTensorLayoutStrideNV(ld,p.blocks,1);
+ tensorViewNV<2,false,1,0> transpose=createTensorViewNV(2,false,1,0);
+ coopmat<bfloat16_t,gl_ScopeWorkgroup,32,128,gl_MatrixUseA> a;
+ coopmat<bfloat16_t,gl_ScopeWorkgroup,128,64,gl_MatrixUseB> b;
+ coopmat<float,gl_ScopeWorkgroup,32,64,gl_MatrixUseAccumulator> accum=coopmat<float,gl_ScopeWorkgroup,32,64,gl_MatrixUseAccumulator>(0);
+ coopMatLoadTensorNV(a,q,0,sliceTensorLayoutNV(la,query,32,0,128),value);coopMatLoadTensorNV(b,keys,0,sliceTensorLayoutNV(lb,key,64,0,128),transpose);accum=coopMatMulAdd(a,b,accum);coopMatStoreTensorNV(accum,y,0,sliceTensorLayoutNV(ld,query,32,key,64));
+}

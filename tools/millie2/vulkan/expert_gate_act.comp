@@ -1,0 +1,84 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "math.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Weights { uint w[]; };
+layout(set=0,binding=1,std430) readonly buffer Input { float x[]; };
+layout(set=0,binding=2,std430) readonly buffer Experts { uint ids[]; };
+layout(set=0,binding=3,std430) writeonly buffer Output { float y[]; };
+layout(binding=8,std140) uniform Params { uint M; uint K; uint stride; uint split; uint kind; uint experts; } p;
+uint byte_at(uint i) { return (w[i/4] >> ((i%4)*8)) & 255u; }
+uint word_at(uint i) {
+ uint a=w[i/4], shift=(i%4)*8;
+ return shift==0 ? a : (a>>shift)|(w[i/4+1]<<(32-shift));
+}
+float half_round(float a) {
+ uint bits=floatBitsToUint(a),sign=bits&0x80000000u,mag=bits&0x7fffffffu;
+ if(mag<0x38800000u)return sign==0?roundEven(abs(a)*16777216.0)/16777216.0:-roundEven(abs(a)*16777216.0)/16777216.0;
+ uint rounded=(mag+4095u+((mag>>13)&1u))&0xffffe000u;
+ return uintBitsToFloat(sign|rounded);
+}
+float bf_round(float a) { uint b=floatBitsToUint(a);return uintBitsToFloat((b+32767u+((b>>16)&1u))&0xffff0000u); }
+float scale_at(uint base,uint group) {
+ float d=unpackHalf2x16(byte_at(base)|(byte_at(base+1)<<8)).x;
+ int q=int(byte_at(base+2+group));if(q>=128)q-=256;
+ return half_round(d*float(q));
+}
+shared float partial[4];
+#define MILLIE_Q3_DOT
+#include "q3_weights.glsl"
+void main() {
+ uint lane=gl_SubgroupInvocationID;
+ uint pair=gl_WorkGroupID.x*2+gl_SubgroupID/2;uint row=pair+(gl_SubgroupID%2)*(p.M/2);
+ uint e=gl_GlobalInvocationID.y,t=gl_GlobalInvocationID.z;
+ // This kernel requires subgroup size 32; the host checks device support.
+ if(row>=p.M || e>=p.experts)return;
+ uint base=p.stride==0?0:ids[t*p.experts+e]*p.stride;
+ float sum=0;
+ if(p.kind==2) {
+  sum=q3_dot(base,row,p.K,(p.split!=0?(t*p.experts+e):t)*p.K,lane);
+ } else if(p.kind==0) {
+  // Four lanes share one 128-weight ternary group; each owns a 32-bit mask.
+  uint local=lane%4,sg=lane/4;
+  for(uint g0=0;g0<p.K/128;g0+=8) {
+   uint g=g0+sg;bool valid_group=g<p.K/128;
+   uint group=row*(p.K/128)+g;
+   uint s=base+(group/32)*802;
+   uint c=s+34+(group%32)*24;
+   uint mask=valid_group?word_at(c+local*4):0;
+   // Count preceding nonzeros within this four-lane mask group.
+   uint count=bitCount(mask),sibling=subgroupShuffle(count,lane^1u);
+   uint first_pair=subgroupShuffle(count+sibling,lane^2u);
+   uint rank=(local>=2?first_pair:0u)+(local%2!=0?sibling:0u);
+   if(valid_group) {
+    uint signs0=word_at(c+16),signs1=word_at(c+20);
+    // A lane consumes at most 32 signs; extract its stream once.
+    uint shift=rank&31u;
+    uint sign_bits=rank<32?((signs0>>shift)|(shift==0?0u:signs1<<(32-shift))):signs1>>shift;
+    float acc=0;
+    uint remaining=mask;
+    while(remaining!=0) {
+     uint j=findLSB(remaining),positive=sign_bits&1u;
+     float value=x[(p.split!=0?(t*p.experts+e)*p.K:t*p.K)+g*128+local*32+j];
+     acc+=positive!=0?value:-value;
+     sign_bits>>=1;remaining&=remaining-1u;
+    }
+    sum+=acc*scale_at(s,group%32);
+   }
+  }
+ } else {
+  for(uint g=lane;g<p.K/16;g+=32) {
+   uint group=row*(p.K/16)+g,s=base+(group/32)*290,c=s+34+(group%32)*8;
+   float scale;if(p.kind==4){s=base+group*10;c=s+2;scale=unpackHalf2x16(byte_at(s)|(byte_at(s+1)<<8)).x;}else scale=scale_at(s,group%32);
+   for(uint j=0;j<8;j++) {
+    uint codes=byte_at(c+j),ix=(p.split!=0?(t*p.experts+e)*p.K:t*p.K)+g*16+2*j;
+    sum+=bf_round((float(codes&15u)-7.5)*scale)*x[ix];
+    sum+=bf_round((float(codes>>4)-7.5)*scale)*x[ix+1];
+   }
+  }
+ }
+ sum=subgroupAdd(sum);
+ if(lane==0)partial[gl_SubgroupID]=hf(sum);barrier();if(lane==0&&gl_SubgroupID%2==0){float gate=partial[gl_SubgroupID],up=partial[gl_SubgroupID+1];y[(t*p.experts+e)*(p.M/2)+pair]=hf(hf(gate*hf(sigmoid(gate)))*up);}
+}

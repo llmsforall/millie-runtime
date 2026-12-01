@@ -1,0 +1,18 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+float operand_half(float value){return unpackHalf2x16(packHalf2x16(vec2(value,0))).x;}
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Q {float q[];};
+layout(binding=1,std430) readonly buffer K {uint keys[];};
+layout(binding=2,std430) readonly buffer V {uint vals[];};
+layout(binding=3,std430) writeonly buffer Out {float result[];};
+layout(binding=4,std430) readonly buffer I {uint ids[];};
+layout(binding=8,std140) uniform P {uint length;uint context;uint selected;uint parts;uint sparse;uint gathered;}p;
+uint kb(uint at){return (keys[at/4]>>((at%4)*8))&255u;}
+uint vb(uint at){return (vals[at/4]>>((at%4)*8))&255u;}
+float kval(uint base,uint j){uint at=base+(j/32)*34;float d=unpackHalf2x16(kb(at)|(kb(at+1)<<8)).x;int v=int(kb(at+2+j%32));if(v>=128)v-=256;return operand_half(float(v)*d);}
+float vval(uint base,uint j){uint at=base+(j/32)*34;float d=unpackHalf2x16(vb(at)|(vb(at+1)<<8)).x;int v=int(vb(at+2+j%32));if(v>=128)v-=256;return operand_half(float(v)*d);}
+void main(){uint lane=gl_SubgroupInvocationID,part=gl_GlobalInvocationID.x/32,h=gl_GlobalInvocationID.y;if(part>=p.parts)return;float acc[8];for(uint j=0;j<8;j++)acc[j]=0;float maxs=-1.0/0.0,total=0;
+ for(uint at=part*64;at<min((part+1)*64,p.selected);at++){uint token=p.gathered!=0?at:(p.sparse!=0?ids[at]:at),base=((h/12)*p.context+token)*272;float score=0;for(uint j=0;j<8;j++)score+=operand_half(q[h*256+lane+j*32])*kval(base,lane+j*32);score=subgroupAdd(score)/16.0;float next=max(maxs,score),old=exp(maxs-next),prob=exp(score-next);total=total*old+prob;for(uint j=0;j<8;j++)acc[j]=acc[j]*old+prob*vval(base,lane+j*32);maxs=next;}
+ for(uint j=0;j<8;j++)result[(h*p.parts+part)*257+lane+j*32]=acc[j]/total;if(lane==0)result[(h*p.parts+part)*257+256]=maxs+log(total);
+}

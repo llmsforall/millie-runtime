@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#include "math.glsl"
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer W {bfloat16_t w[];};
+layout(binding=1,std430) readonly buffer X {bfloat16_t x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint rows,cols,tokens;}p;
+layout(buffer_reference,std430,buffer_reference_align=4) buffer F {float v;};
+bfloat16_t value(const in F block,const in uint blockCoords[2],const in uint coord[2]){return bfloat16_t(block.v);}
+float rounded(const in uint row,const in uint col,const in float v){return bf(v);}
+void main(){uint row=gl_WorkGroupID.x*128,token=gl_WorkGroupID.y*128;
+ tensorLayoutNV<2,gl_CooperativeMatrixClampModeConstantNV> la=createTensorLayoutNV(2,gl_CooperativeMatrixClampModeConstantNV),lb=createTensorLayoutNV(2,gl_CooperativeMatrixClampModeConstantNV),ld=createTensorLayoutNV(2,gl_CooperativeMatrixClampModeConstantNV);
+ la=setTensorLayoutDimensionNV(la,p.rows,p.cols);la=setTensorLayoutStrideNV(la,p.cols,1);
+ lb=setTensorLayoutDimensionNV(lb,p.tokens,p.cols);lb=setTensorLayoutStrideNV(lb,p.cols,1);
+ ld=setTensorLayoutDimensionNV(ld,p.tokens,p.rows);ld=setTensorLayoutStrideNV(ld,p.rows,1);
+ tensorViewNV<2,false,1,0> transpose=createTensorViewNV(2,false,1,0);
+ coopmat<bfloat16_t,gl_ScopeWorkgroup,128,32,gl_MatrixUseA> a;
+ coopmat<bfloat16_t,gl_ScopeWorkgroup,32,128,gl_MatrixUseB> b;
+ coopmat<float,gl_ScopeWorkgroup,128,128,gl_MatrixUseAccumulator> accum=coopmat<float,gl_ScopeWorkgroup,128,128,gl_MatrixUseAccumulator>(0);
+ for(uint k=0;k<p.cols;k+=32){coopMatLoadTensorNV(a,w,0,sliceTensorLayoutNV(la,row,128,k,32));coopMatLoadTensorNV(b,x,0,sliceTensorLayoutNV(lb,token,128,k,32),transpose);accum=coopMatMulAdd(a,b,accum);}coopMatPerElementNV(accum,accum,rounded);coopMatStoreTensorNV(accum,y,0,sliceTensorLayoutNV(ld,token,128,row,128),transpose);
+}

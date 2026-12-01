@@ -1,0 +1,21 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "math.glsl"
+#include "yarn.glsl"
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=1,std430) buffer Tail {float tail[];};
+layout(binding=2,std430) readonly buffer W {float w[];};
+layout(binding=3,std430) writeonly buffer K {uint keys[];};
+layout(binding=8,std140) uniform P {uint mode,start,tokens;}p;
+shared float sums[8];shared float normalized[128];
+void main(){uint lane=gl_LocalInvocationID.x;
+ if(p.mode==1){for(uint i=gl_GlobalInvocationID.x;i<512;i+=gl_NumWorkGroups.x*256){uint slot=i/128,col=i%128,last=p.start+p.tokens-1;uint at=last-((last+4-slot)%4);if(last+4-slot>=4&&at>=p.start&&at<=last)tail[i]=x[(at-p.start)*640+512+col];}return;}
+ uint block=p.start/4+gl_WorkGroupID.x;float value=0;if(lane<128){for(uint j=0;j<4;j++){uint at=block*4+j;value+=at<p.start?tail[j*128+lane]:x[(at-p.start)*640+512+lane];}value=bf(value*.25);}
+ float sum=subgroupAdd(value*value);if(gl_SubgroupInvocationID==0)sums[gl_SubgroupID]=sum;barrier();float total=0;for(uint j=0;j<8;j++)total+=sums[j];float inv=inversesqrt(total/128+1e-6);if(lane<128)normalized[lane]=bf(value*inv*(w[lane]+1));barrier();
+ if(lane<128){float result=normalized[lane];if(lane<64){uint j=lane%32;precise float angle=float(block*4)*rotary_frequency(j);vec2 trig=rotary_trig(angle);float cs=bf(trig.x),sn=bf(trig.y),a=normalized[j],b=normalized[j+32];result=lane<32?bf(bf(a*cs)-bf(b*sn)):bf(bf(b*cs)+bf(a*sn));}uint bits=floatBitsToUint(result)>>16u;
+  uint other=subgroupShuffleXor(bits,1u);
+  if((lane&1u)==0u)keys[block*64+lane/2u]=bits|(other<<16u);}
+}

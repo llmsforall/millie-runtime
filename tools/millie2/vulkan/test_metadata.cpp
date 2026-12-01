@@ -1,0 +1,7 @@
+#include "GGUFMetadata.hpp"
+#include <iostream>
+using Bytes=std::vector<unsigned char>;
+template<class T>void put(Bytes&b,T v){auto*p=(unsigned char*)&v;b.insert(b.end(),p,p+sizeof(T));}
+void text(Bytes&b,const std::string&s){put<uint64_t>(b,s.size());b.insert(b.end(),s.begin(),s.end());}
+Bytes fixture(uint32_t version){Bytes b;put<uint32_t>(b,0x46554747);put<uint32_t>(b,version);put<uint64_t>(b,0);put<uint64_t>(b,4);text(b,"general.architecture");put<uint32_t>(b,8);text(b,"fixture");text(b,"unused.array");put<uint32_t>(b,9);put<uint32_t>(b,8);put<uint64_t>(b,2);text(b,"unused");text(b,"");text(b,"other.context_length");put<uint32_t>(b,4);put<uint32_t>(b,100);text(b,"fixture.context_length");put<uint32_t>(b,4);put<uint32_t>(b,262144);return b;}
+int main(){try{for(uint32_t version:{2,3}){auto bytes=fixture(version);if(millie_vk::GGUFMetadata(bytes).context_limit()!=262144)throw std::runtime_error("Context metadata mismatch");for(size_t end=0;end<bytes.size();end++){Bytes truncated(bytes.begin(),bytes.begin()+end);bool rejected=false;try{millie_vk::GGUFMetadata(truncated).context_limit();}catch(const std::runtime_error&){rejected=true;}if(!rejected)throw std::runtime_error("Accepted truncated metadata");}bytes[0]=0;bool rejected=false;try{millie_vk::GGUFMetadata(bytes).context_limit();}catch(const std::runtime_error&){rejected=true;}if(!rejected)throw std::runtime_error("Accepted invalid magic");}std::cout<<"GGUF context metadata and truncation checks passed\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<std::endl;return 1;}}

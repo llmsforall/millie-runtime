@@ -1,0 +1,48 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint specialized_cols=0;
+layout(set=0,binding=0,std430) readonly buffer Weights { uint w[]; };
+layout(set=0,binding=1,std430) readonly buffer Input { float x[]; };
+layout(set=0,binding=2,std430) readonly buffer Experts { uint ids[]; };
+layout(set=0,binding=3,std430) writeonly buffer Output { float y[]; };
+layout(binding=8,std140) uniform Params { uint M; uint K; uint stride; uint split; uint kind; uint experts; } p;
+uint byte_at(uint i) { return (w[i/4] >> ((i%4)*8)) & 255u; }
+uint word_at(uint i) {
+ uint a=w[i/4], shift=(i%4)*8;
+ return shift==0 ? a : (a>>shift)|(w[i/4+1]<<(32-shift));
+}
+float half_round(float a) {
+ uint bits=floatBitsToUint(a),sign=bits&0x80000000u,mag=bits&0x7fffffffu;
+ if(mag<0x38800000u)return sign==0?roundEven(abs(a)*16777216.0)/16777216.0:-roundEven(abs(a)*16777216.0)/16777216.0;
+ uint rounded=(mag+4095u+((mag>>13)&1u))&0xffffe000u;
+ return uintBitsToFloat(sign|rounded);
+}
+float bf_round(float a) { uint b=floatBitsToUint(a);return uintBitsToFloat((b+32767u+((b>>16)&1u))&0xffff0000u); }
+float scale_at(uint base,uint group) {
+ float d=unpackHalf2x16(byte_at(base)|(byte_at(base+1)<<8)).x;
+ int q=int(byte_at(base+2+group));if(q>=128)q-=256;
+ return half_round(d*float(q));
+}
+void main() {
+ uint cols=specialized_cols!=0?specialized_cols:p.K;
+ uint stride=specialized_cols!=0?0u:p.stride,split=specialized_cols!=0?0u:p.split;
+ uint kind=specialized_cols!=0?3u:p.kind,experts=specialized_cols!=0?1u:p.experts;
+ uint lane=gl_SubgroupInvocationID;
+ uint row=gl_GlobalInvocationID.x/32;
+ uint e=gl_GlobalInvocationID.y,t=gl_GlobalInvocationID.z;
+ // This kernel requires subgroup size 32; the host checks device support.
+ if(row>=p.M || e>=experts)return;
+ uint base=stride==0?0:ids[t*experts+e]*stride;
+ float sum=0;
+  uint local=lane%2,sg=lane/2;
+  for(uint g=sg;g<cols/16;g+=16) {
+   uint group=row*(cols/16)+g,s=base+(group/32)*290,c=s+34+(group%32)*8;
+   float scale;if(kind==4){s=base+group*10;c=s+2;scale=unpackHalf2x16(byte_at(s)|(byte_at(s+1)<<8)).x;}else scale=scale_at(s,group%32);
+   // Each lane consumes eight nibbles from one packed word.
+   uint codes=word_at(c+local*4);
+   for(uint j=0;j<8;j++){uint col=local*8+j,code=(codes>>(j*4))&15u,ix=(split!=0?(t*experts+e)*cols:t*cols)+g*16+col;sum+=bf_round((float(code)-7.5)*scale)*x[ix];}
+  }
+ sum=subgroupAdd(sum);
+ if(lane==0)y[(t*experts+e)*p.M+row]=kind>=3?bf_round(sum):sum;
+}

@@ -1,0 +1,10 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=3,std430) writeonly buffer Y {uint y[];};
+layout(binding=8,std140) uniform P {uint groups,kind;}p;
+uint byte_at(uint i){return (w[i/4]>>((i%4)*8))&255u;}
+uint bf_bits(float x){uint b=floatBitsToUint(x);return (b+32767u+((b>>16)&1u))>>16;}
+void main(){uint g=gl_GlobalInvocationID.x;if(g>=p.groups)return;uint s=g/32*290,c=s+34+(g%32)*8;float scale;if(p.kind==4){s=g*10;c=s+2;scale=unpackHalf2x16(byte_at(s)|(byte_at(s+1)<<8)).x;}else{float d=unpackHalf2x16(byte_at(s)|(byte_at(s+1)<<8)).x;int q=int(byte_at(s+2+g%32));if(q>=128)q-=256;scale=hf(d*float(q));}for(uint j=0;j<8;j++){uint code=byte_at(c+j);y[g*8+j]=bf_bits((float(code&15u)-7.5)*scale)|(bf_bits((float(code>>4)-7.5)*scale)<<16);}}

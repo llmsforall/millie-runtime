@@ -1,0 +1,13 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer W {float w[];};
+layout(binding=1,std430) readonly buffer X {float x[];};
+layout(binding=2,std430) readonly buffer B {float base[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint rows,cols,base_stride;}p;
+shared float partial[4];
+// Admission adapter accumulation remains float32, without BF16 projection rounding.
+void main(){uint row=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,t=gl_WorkGroupID.z;float sum=0;
+ for(uint j=lane;j<p.cols;j+=128)sum+=w[row*p.cols+j]*x[t*p.cols+j];sum=subgroupAdd(sum);
+ if(gl_SubgroupInvocationID==0)partial[gl_SubgroupID]=sum;barrier();if(lane==0){float value=partial[0]+partial[1]+partial[2]+partial[3];if(p.base_stride!=0)value+=base[t*p.base_stride+row];y[t*p.rows+row]=value;}}

@@ -1,0 +1,7 @@
+#version 450
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer X {uint x[];};
+layout(binding=3,std430) writeonly buffer Y {uint y[];};
+layout(binding=8,std140) uniform P {uint total,output_stride,input_stride;}p;
+shared uint selected[512];
+void main(){uint lane=gl_LocalInvocationID.x,batch=gl_WorkGroupID.y,total=p.total+batch;if(total<=2048&&p.output_stride!=0)return;selected[lane]=x[2*(batch*p.input_stride+lane)+1];selected[lane+256]=x[2*(batch*p.input_stride+lane+256)+1];barrier();for(uint stage=2;stage<=512;stage*=2)for(uint distance=stage/2;distance>0;distance/=2){for(uint t=0;t<2;t++){uint i=lane+t*256,j=i^distance;if(i<j){uint a=selected[i],b=selected[j];if(((i&stage)==0&&a>b)||((i&stage)!=0&&a<b)){selected[i]=b;selected[j]=a;}}}barrier();}for(uint t=0;t<2;t++){uint i=lane+t*256;for(uint j=0;j<4;j++)y[batch*p.output_stride+i*4+j]=selected[i]*4+j;}if(lane<total%4)y[batch*p.output_stride+2048+lane]=(total/4)*4+lane;}

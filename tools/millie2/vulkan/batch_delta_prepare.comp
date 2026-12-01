@@ -1,0 +1,18 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Current {float x[];};
+layout(binding=1,std430) readonly buffer Weight {float weight[];};
+layout(binding=2,std430) buffer History {float history[];};
+layout(binding=3,std430) writeonly buffer Result {float y[];};
+layout(binding=4,std430) readonly buffer Alog {float alog[];};
+layout(binding=5,std430) readonly buffer Bias {float bias[];};
+layout(binding=8,std140) uniform P {uint op,n,k,m;}p;
+void main(){uint i=gl_GlobalInvocationID.x,lane=gl_SubgroupInvocationID,t=gl_GlobalInvocationID.y;
+ if(p.op==0){if(i>=p.n)return;float s=0;for(uint j=0;j<4;j++)s+=bf(x[(t+j)*p.n+i]*weight[i*4+j]);s=bf(s);y[t*p.n+i]=bf(s*bf(sigmoid(s)));}
+ if(p.op==1){uint head=i/32;if(head>=32)return;float ss=0;for(uint j=lane;j<128;j+=32){float a=x[t*10240+head*128+j];ss+=a*a;}float inv=inversesqrt(subgroupAdd(ss)+1e-6);if(head<16)inv/=sqrt(128.0);for(uint j=lane;j<128;j+=32)y[t*4096+head*128+j]=x[t*10240+head*128+j]*inv;}
+ if(p.op==2){if(i>=48)return;float z=x[t*48+i]+bias[i];float sp=max(z,0)+log(1+exp(-abs(z)));y[t*96+i]=exp(-exp(alog[i])*sp);y[t*96+48+i]=sigmoid(weight[t*48+i]);}
+ if(p.op==3){uint head=i/32;if(head>=48)return;float ss=0;for(uint j=lane;j<128;j+=32){float a=bf(x[t*6144+head*128+j]);ss+=a*a;}float inv=inversesqrt(subgroupAdd(ss)/128.0+1e-6);for(uint j=lane;j<128;j+=32){float a=bf(bf(x[t*6144+head*128+j])*inv*weight[j]);y[t*6144+head*128+j]=bf(a*sigmoid(history[p.m==0?t*6144+head*128+j:t*p.m+10240+head*128+j]));}}
+}

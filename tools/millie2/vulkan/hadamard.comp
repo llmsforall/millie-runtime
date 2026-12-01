@@ -1,0 +1,7 @@
+#version 450
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint n;}p;
+shared float values[256];
+void main(){uint lane=gl_LocalInvocationID.x,block=gl_WorkGroupID.x;values[lane]=lane<p.n?x[block*p.n+lane]:0;barrier();for(uint s=1;s<p.n;s*=2){float a=values[lane],b=values[lane^s];barrier();values[lane]=(lane&s)!=0?b-a:a+b;barrier();}if(lane<p.n)y[block*p.n+lane]=values[lane]*inversesqrt(float(p.n));}

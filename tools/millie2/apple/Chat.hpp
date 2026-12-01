@@ -1,0 +1,115 @@
+#pragma once
+#include <nlohmann/json.hpp>
+#include "jinja/parser.h"
+#include <fstream>
+#include <functional>
+#include <regex>
+
+namespace millie2 {
+using Json=nlohmann::ordered_json;
+inline std::string render(const Json& request,const std::string& source,bool generation=true) {
+    auto messages=request.at("messages");
+    if(!messages.is_array()||messages.empty()) throw std::invalid_argument("messages must be a nonempty array");
+    for(auto& message:messages) {
+        const auto role=message.at("role").get<std::string>();
+        if(role!="system"&&role!="user"&&role!="assistant"&&role!="tool")
+            throw std::invalid_argument("Unsupported message role: "+role);
+        if(message.contains("content")&&message["content"].is_array()) {
+            std::string content;
+            for(auto& part:message["content"]) {
+                if(part.value("type","")!="text") throw std::invalid_argument("This runtime supports text input only");
+                content+=part.at("text").get<std::string>();
+            }
+            message["content"]=content;
+        }
+        if(message.contains("tool_calls")) for(auto& call:message["tool_calls"]) {
+            auto& args=call["function"]["arguments"];
+            if(args.is_string()) args=Json::parse(args.get<std::string>());
+            if(!args.is_object()) throw std::invalid_argument("Tool arguments must be an object");
+        }
+    }
+    jinja::lexer lex;
+    auto program=jinja::parse_from_tokens(lex.tokenize(source));
+    jinja::context ctx(source);
+    Json globals={{"messages",messages},{"add_generation_prompt",generation},{"tools",request.value("tools",Json::array())}};
+    if(request.contains("chat_template_kwargs"))for(auto& item:request.at("chat_template_kwargs").items())globals[item.key()]=item.value();
+    jinja::global_from_json(ctx,globals,false);
+    jinja::runtime runtime(ctx);
+    return jinja::render_string_parts(jinja::runtime::gather_string_parts(runtime.execute(program)));
+}
+inline std::string trim(std::string s) {
+    auto a=s.find_first_not_of(" \r\n\t"),b=s.find_last_not_of(" \r\n\t");
+    return a==std::string::npos?"":s.substr(a,b-a+1);
+}
+inline size_t utf8Prefix(const std::string& bytes,size_t count) {
+    for(size_t i=0;i<count;) {
+        unsigned char ch=bytes[i];size_t len=ch<128?1:(ch&224)==192?2:(ch&240)==224?3:(ch&248)==240?4:1;
+        if(i+len>count)return i;i+=len;
+    }
+    return count;
+}
+// Keep markers and incomplete UTF-8 out of streamed user-visible deltas.
+class ChatStream {
+    std::string pending;
+    bool thinking;
+    Json tools;
+    std::string completionId;
+    int callIndex=0;
+    std::function<void(Json)> emit;
+    void tool(const std::string& text) {
+        static const std::regex fn(R"(<function=([^>]+)>([\s\S]*?)</function>)");
+        static const std::regex param(R"(<parameter=([^>]+)>([\s\S]*?)</parameter>)");
+        std::smatch match;
+        if(!std::regex_search(text,match,fn)) throw std::runtime_error("Malformed generated tool call");
+        auto name=trim(match[1]);auto body=match[2].str();Json args=Json::object(),properties=Json::object();
+        for(auto& t:tools) if(t.at("function").value("name","")==name)
+            properties=t["function"].value("parameters",Json::object()).value("properties",Json::object());
+        for(std::sregex_iterator it(body.begin(),body.end(),param),end;it!=end;++it) {
+            auto key=trim((*it)[1]),value=(*it)[2].str();
+            // Remove the format's framing newline, preserving indentation and
+            // additional newlines inside string arguments (patches/code).
+            if(value.rfind("\r\n",0)==0)value.erase(0,2);else if(value.rfind("\n",0)==0)value.erase(0,1);
+            if(value.size()>=2&&value.compare(value.size()-2,2,"\r\n")==0)value.resize(value.size()-2);
+            else if(!value.empty()&&value.back()=='\n')value.pop_back();
+            auto type=properties.contains(key)?properties[key].value("type",Json("string")):Json("string");
+            bool stringType=type=="string",nullable=type=="null";
+            if(type.is_array())for(auto& item:type){stringType=stringType||item=="string";nullable=nullable||item=="null";}
+            if(nullable&&trim(value)=="null")args[key]=nullptr;
+            else if(stringType)args[key]=value;
+            else {auto parsed=Json::parse(value,nullptr,false);args[key]=parsed.is_discarded()?Json(value):parsed;}
+        }
+        auto index=callIndex++;
+        emit({{"tool_calls",Json::array({{{"index",index},{"id","call_"+completionId+"_"+std::to_string(index)},
+            {"type","function"},{"function",{{"name",name},{"arguments",args.dump()}}}}})}});
+    }
+public:
+    ChatStream(std::string id, bool think, Json definitions, std::function<void(Json)> callback)
+        : thinking(think), tools(std::move(definitions)), completionId(std::move(id)), emit(std::move(callback)) {}
+    bool inThinking()const{return thinking;}
+    bool hasCalls()const{return callIndex>0;}
+    void feed(const std::string& bytes,bool final=false) {
+        pending+=bytes;
+        for(;;) {
+            const std::string marker=thinking?"</think>":"<tool_call>";
+            auto at=pending.find(marker);
+            if(at!=std::string::npos) {
+                if(at) emit({{thinking?"reasoning_content":"content",pending.substr(0,at)}});
+                pending.erase(0,at);
+                if(thinking){pending.erase(0,marker.size());thinking=false;continue;}
+                auto end=pending.find("</tool_call>");
+                if(end==std::string::npos){if(final)throw std::runtime_error("Incomplete generated tool call");return;}
+                tool(pending.substr(0,end+12));pending.erase(0,end+12);continue;
+            }
+            size_t hold=0;
+            if(!final) for(size_t n=1;n<marker.size()&&n<=pending.size();n++)
+                if(pending.compare(pending.size()-n,n,marker,0,n)==0)hold=n;
+            size_t count=pending.size()-hold;
+            // A BPE token may end partway through a Unicode codepoint.
+            count=utf8Prefix(pending,count);
+            if(count){emit({{thinking?"reasoning_content":"content",pending.substr(0,count)}});pending.erase(0,count);}
+            if(final&&!pending.empty())throw std::runtime_error("Incomplete UTF-8 output");
+            return;
+        }
+    }
+};
+}

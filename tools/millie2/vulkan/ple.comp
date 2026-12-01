@@ -1,0 +1,16 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer A {float a[];};
+layout(binding=1,std430) readonly buffer B {float b[];};
+layout(binding=2,std430) readonly buffer C {float c[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=4,std430) buffer Past {float past[];};
+layout(binding=5,std430) readonly buffer W {float weight[];};
+layout(binding=8,std140) uniform P {uint op;uint n;}p;
+void main(){uint i=gl_GlobalInvocationID.x,lane=gl_SubgroupInvocationID;
+ if(p.op==0){uint h=i/32;if(h>=4)return;float sum=0;for(uint j=lane;j<2560;j+=32)sum+=bf(a[h*2560+j]*b[h*2560+j]);sum=bf(subgroupAdd(sum)/sqrt(2560.0));float gate=bf(sqrt(max(abs(sum),1e-6))*sign(sum));for(uint j=lane;j<2560;j+=32)y[h*2560+j]=bf(bf(sigmoid(gate))*c[j]);}
+ if(p.op==1){if(i>=p.n)return;float v=bf(past[i]*weight[i*4])+bf(past[3*p.n+i]*weight[i*4+1])+bf(past[6*p.n+i]*weight[i*4+2])+bf(c[i]*weight[i*4+3]);v=bf(v);y[i]=bf(bf(a[i]+b[i])+bf(v*bf(sigmoid(v))));for(uint j=0;j<8;j++)past[j*p.n+i]=past[(j+1)*p.n+i];past[8*p.n+i]=c[i];}
+}

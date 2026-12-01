@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint TOKENS=5;
+layout(constant_id=1) const uint COLS=0;
+layout(constant_id=2) const uint KIND=0;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=1,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint rows,cols,tokens,kind;}p;
+uint byte_at(uint i){return (w[i/4]>>((i%4)*8))&255u;}
+uint word_at(uint i){uint shift=(i%4)*8;return shift==0?w[i/4]:(w[i/4]>>shift)|(w[i/4+1]<<(32-shift));}
+void main(){
+ uint lane=gl_SubgroupInvocationID,row=gl_GlobalInvocationID.x/32;
+ uint cols=COLS==0?p.cols:COLS,kind=KIND==0?p.kind:KIND;
+ if(row>=p.rows)return;
+ float sums[TOKENS];for(uint t=0;t<TOKENS;t++)sums[t]=0;
+ // Match each format's scalar decoder reduction order.
+ if(kind==4){
+  for(uint g=lane;g<cols/16;g+=32){
+   uint base=(row*(cols/16)+g)*10;float scale=unpackHalf2x16(byte_at(base)|(byte_at(base+1)<<8)).x;
+   for(uint j=0;j<8;j++){uint codes=byte_at(base+2+j);float low=bf((float(codes&15u)-7.5)*scale),high=bf((float(codes>>4)-7.5)*scale);
+    for(uint t=0;t<TOKENS;t++){sums[t]+=low*x[t*cols+g*16+j*2];sums[t]+=high*x[t*cols+g*16+j*2+1];}
+   }
+  }
+ }else for(uint g=lane/2;g<cols/16;g+=16){
+  uint group=row*(cols/16)+g,base=(group/32)*290,code_at=base+34+(group%32)*8;
+  float scale;
+  if(kind==4){base=group*10;code_at=base+2;scale=unpackHalf2x16(byte_at(base)|(byte_at(base+1)<<8)).x;}
+  else{float d=unpackHalf2x16(byte_at(base)|(byte_at(base+1)<<8)).x;int q=int(byte_at(base+2+group%32));if(q>=128)q-=256;scale=hf(d*float(q));}
+  uint codes=word_at(code_at+(lane%2)*4);
+  for(uint j=0;j<8;j++){
+   uint col=g*16+(lane%2)*8+j;float value=bf((float((codes>>(j*4))&15u)-7.5)*scale);
+   for(uint t=0;t<TOKENS;t++)sums[t]+=value*x[t*cols+col];
+  }
+ }
+ for(uint t=0;t<TOKENS;t++){float sum=subgroupAdd(sums[t]);if(lane==0)y[t*p.rows+row]=bf(sum);}
+}

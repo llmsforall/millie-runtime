@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+#include "yarn.glsl"
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=1,std430) readonly buffer W {float w[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=4,std430) writeonly buffer G {float gate[];};
+layout(binding=8,std140) uniform P {uint position,interleaved,weights;}p;
+shared float sums[8],values[256];
+void main(){uint lane=gl_LocalInvocationID.x,head=gl_WorkGroupID.x,row=head*256;
+ float v=x[head*(p.interleaved!=0?512:256)+lane];
+ float sum=0;sum+=v*v;sum=subgroupAdd(sum);
+ if(gl_SubgroupInvocationID==0)sums[gl_SubgroupID]=sum;barrier();
+ float total=0;for(uint j=0;j<8;j++)total+=sums[j];
+ float inv=inversesqrt(total/256.0+1e-6);
+ values[lane]=bf(v*inv*(w[(row+lane)%p.weights]+1.0));barrier();
+ float rotated=values[lane];
+ if(lane<64){uint j=lane%32;precise float angle=float(p.position)*rotary_frequency(j);vec2 trig=rotary_trig(angle);float cs=bf(trig.x),sn=bf(trig.y),a=values[j],b=values[j+32];rotated=lane<32?bf(bf(a*cs)-bf(b*sn)):bf(bf(b*cs)+bf(a*sn));}
+ barrier();values[lane]=rotated;barrier();
+ for(uint s=1;s<256;s*=2){float a=values[lane],b=values[lane^s];barrier();values[lane]=(lane&s)!=0?b-a:a+b;barrier();}
+ y[row+lane]=values[lane]*inversesqrt(256.0);
+ if(p.interleaved!=0)gate[row+lane]=x[head*512+256+lane];
+}

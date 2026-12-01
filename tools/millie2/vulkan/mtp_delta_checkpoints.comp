@@ -1,0 +1,15 @@
+#version 450
+// Keep recurrent state in registers across verification tokens and store
+// each token boundary directly for accepted-prefix rollback.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer QK {float qk[];};
+layout(binding=1,std430) readonly buffer V {float value[];};
+layout(binding=2,std430) readonly buffer GB {float gb[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=4,std430) buffer State {float state[];};
+layout(binding=5,std430) writeonly buffer Checkpoints {float snapshots[];};
+layout(binding=8,std140) uniform P {uint tokens;}p;
+void main(){uint lane=gl_SubgroupInvocationID,dv=gl_GlobalInvocationID.x/32,h=gl_GlobalInvocationID.y,hk=h/3;if(dv>=128||h>=48)return;float s[4];for(uint j=0;j<4;j++)s[j]=state[(h*128+dv)*128+lane*4+j];
+ for(uint t=0;t<p.tokens;t++){float kv=0;for(uint j=0;j<4;j++){s[j]*=gb[t*96+h];kv+=s[j]*qk[t*4096+2048+hk*128+lane*4+j];}kv=subgroupAdd(kv);float d=(value[t*10240+4096+h*128+dv]-kv)*gb[t*96+48+h],outv=0;for(uint j=0;j<4;j++){uint k=lane*4+j;s[j]+=qk[t*4096+2048+hk*128+k]*d;snapshots[t*48*128*128+(h*128+dv)*128+k]=s[j];outv+=s[j]*qk[t*4096+hk*128+k];}outv=subgroupAdd(outv);if(lane==0)y[t*6144+h*128+dv]=outv;}
+ for(uint j=0;j<4;j++)state[(h*128+dv)*128+lane*4+j]=s[j];}

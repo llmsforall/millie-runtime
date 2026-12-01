@@ -1,0 +1,7 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer I {uint ids[];};
+layout(binding=3,std430) writeonly buffer S {uint sorted[];};
+layout(binding=8,std140) uniform P {uint tokens,top;}p;
+shared uint count;
+void main(){uint expert=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;if(lane==0)count=0;barrier();for(uint slot=lane;slot<p.tokens*p.top;slot+=128)if(ids[slot]==expert){uint at=atomicAdd(count,1);sorted[expert*(p.tokens+1)+1+at]=slot;}barrier();if(lane==0)sorted[expert*(p.tokens+1)]=count;}

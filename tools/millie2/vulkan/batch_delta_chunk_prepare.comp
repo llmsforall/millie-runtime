@@ -1,0 +1,20 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer QK {float qk[];};
+layout(binding=1,std430) readonly buffer V {float value[];};
+layout(binding=2,std430) readonly buffer GB {float gb[];};
+layout(binding=3,std430) writeonly buffer Pdata {float prepared[];};
+layout(binding=8,std140) uniform P {uint tokens;}p;
+// Solve each chunk independently of its incoming state. Direct gate products
+// preserve exact-zero gates without division or logarithms.
+shared float keys[2048],values[2048],ws[2048],us[2048];
+shared float gates[16],beta[16],prefix[16],decay[256],lower[256];
+void main(){uint lane=gl_LocalInvocationID.x,chunk=gl_WorkGroupID.x,h=gl_WorkGroupID.y,hk=h/3,base=(chunk*48+h)*8464;
+ for(uint t=0;t<16;t++){uint at=chunk*16+t;keys[t*128+lane]=at<p.tokens?qk[at*4096+2048+hk*128+lane]:0;values[t*128+lane]=at<p.tokens?value[at*10240+4096+h*128+lane]:0;}
+ if(lane<16){uint at=chunk*16+lane;gates[lane]=at<p.tokens?gb[at*96+h]:1;beta[lane]=at<p.tokens?gb[at*96+48+h]:0;}barrier();
+ if(lane<16){float v=1;for(uint j=0;j<=lane;j++)v*=gates[j];prefix[lane]=v;prepared[base+8448+lane]=v;}
+ for(uint i=lane;i<256;i+=128){uint t=i/16,j=i%16;float d=1;for(uint k=j+1;k<=t;k++)d*=gates[k];decay[i]=j<=t?d:0;float kk=0,qv=0;if(j<=t){for(uint k=0;k<128;k++){kk+=keys[t*128+k]*keys[j*128+k];if(chunk*16+t<p.tokens)qv+=qk[(chunk*16+t)*4096+hk*128+k]*keys[j*128+k];}}lower[i]=j<t?beta[t]*d*kk:0;prepared[base+8192+i]=j<=t?d*qv:0;}
+ barrier();
+ for(uint t=0;t<16;t++){float w=beta[t]*prefix[t]*keys[t*128+lane],u=beta[t]*values[t*128+lane];for(uint j=0;j<t;j++){w-=lower[t*16+j]*ws[j*128+lane];u-=lower[t*16+j]*us[j*128+lane];}ws[t*128+lane]=w;us[t*128+lane]=u;barrier();}
+ for(uint t=0;t<16;t++){uint at=chunk*16+t;prepared[base+t*128+lane]=ws[t*128+lane];prepared[base+2048+t*128+lane]=us[t*128+lane];prepared[base+4096+t*128+lane]=decay[15*16+t]*keys[t*128+lane];prepared[base+6144+t*128+lane]=at<p.tokens?qk[at*4096+hk*128+lane]:0;}
+}

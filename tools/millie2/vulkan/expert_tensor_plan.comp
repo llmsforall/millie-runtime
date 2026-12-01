@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer S {uint sorted[];};
+layout(binding=3,std430) writeonly buffer P {uint plan[];};
+layout(binding=8,std140) uniform C {uint tokens,top,up_rows,down_rows,tile;}p;
+shared uint matrix_count,vector_count;
+void main(){uint lane=gl_LocalInvocationID.x;if(lane==0){matrix_count=0;vector_count=0;}barrier();uint tile=p.tile==0?16:p.tile;uint vector_start=12+512*((p.tokens+tile-1)/tile);
+ for(uint expert=lane;expert<512;expert+=128){uint count=sorted[expert*(p.tokens+1)];if(count>=4){uint chunks=(count+tile-1)/tile,first=atomicAdd(matrix_count,chunks);for(uint j=0;j<chunks;j++)plan[12+first+j]=expert|(j<<9);}else{uint first=atomicAdd(vector_count,count);for(uint j=0;j<count;j++)plan[vector_start+first+j]=sorted[expert*(p.tokens+1)+1+j];}}
+ barrier();if(lane==0){plan[0]=p.up_rows/128;plan[1]=matrix_count;plan[2]=1;plan[3]=p.up_rows/4;plan[4]=vector_count;plan[5]=1;plan[6]=p.down_rows/128;plan[7]=matrix_count;plan[8]=1;plan[9]=p.down_rows/4;plan[10]=vector_count;plan[11]=1;}
+}

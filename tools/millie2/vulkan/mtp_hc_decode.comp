@@ -1,0 +1,17 @@
+#version 450
+// Store decoded BF16 pairs in lane-major order. Each invocation owns a full
+// destination word, including zero padding in the 320-column projection.
+#extension GL_GOOGLE_include_directive : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=3,std430) writeonly buffer Y {uint y[];};
+layout(binding=8,std140) uniform P {uint rows,cols,padded,lanes,kind;}p;
+uint byte_at(uint i){return (w[i/4]>>((i%4)*8))&255u;}
+uint decoded(uint dest){uint row=dest/p.padded,slot=dest%p.padded,col=(slot/(p.lanes*16))*p.lanes*16+(slot%p.lanes)*16+(slot/p.lanes)%16;if(col>=p.cols)return 0;
+ uint group=(row*p.cols+col)/16,base=(group/32)*290,at=base+34+(group%32)*8;float scale;
+ if(p.kind==4){base=group*10;at=base+2;scale=unpackHalf2x16(byte_at(base)|(byte_at(base+1)<<8)).x;}
+ else{float d=unpackHalf2x16(byte_at(base)|(byte_at(base+1)<<8)).x;int q=int(byte_at(base+2+group%32));if(q>=128)q-=256;scale=hf(d*float(q));}
+ uint code=(byte_at(at+(col%16)/2)>>((col%2)*4))&15u;return floatBitsToUint(bf((float(code)-7.5)*scale))>>16;
+}
+void main(){uint i=gl_GlobalInvocationID.x;if(i>=p.rows*p.padded/2)return;y[i]=decoded(i*2)|(decoded(i*2+1)<<16);}

@@ -1,0 +1,13 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=1,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint rows,cols;}p;
+// Load four successive reduction iterations before accumulating them in the
+// original order. The host selects this kernel only for widths divisible by 512.
+shared float partial[4];
+void main(){uint row=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,t=gl_GlobalInvocationID.z;if(row>=p.rows)return;float sum=0;uint shift=(lane%2)*16;for(uint j=lane;j<p.cols;j+=512){uint at=(row*p.cols+j)/2;uvec4 bits=uvec4(w[at],w[at+64],w[at+128],w[at+192]);vec4 weights=uintBitsToFloat(((bits>>uvec4(shift))&uvec4(65535u))<<uvec4(16));uint ix=t*p.cols+j;vec4 values=vec4(x[ix],x[ix+128],x[ix+256],x[ix+384]);sum+=weights.x*values.x;sum+=weights.y*values.y;sum+=weights.z*values.z;sum+=weights.w*values.w;}sum=subgroupAdd(sum);if(gl_SubgroupInvocationID==0)partial[gl_SubgroupID]=sum;barrier();if(lane==0)y[t*p.rows+row]=bf(partial[0]+partial[1]+partial[2]+partial[3]);}

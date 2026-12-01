@@ -1,0 +1,42 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "math.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=1,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=5,std430) readonly buffer Plan {uint plan[];};
+layout(binding=4,std430) readonly buffer S {uint sorted[];};
+layout(binding=8,std140) uniform P {uint rows,cols,stride,split,kind,experts,tile_size,encoding;}p;
+// Each decoded weight tile is reused across 32 routed tokens. The final
+// conversion preserves the FP16 boundary consumed by activation and mixing.
+// Reuse the operand storage for output after the final workgroup barrier.
+shared float16_t tile[96*72];
+uint byte_at(uint i){return(w[i/4]>>((i%4)*8))&255u;}
+uint word_at(uint i){uint shift=(i%4)*8;return shift==0?w[i/4]:(w[i/4]>>shift)|(w[i/4+1]<<(32-shift));}
+#include "q3_weights.glsl"
+void main(){uint lane=gl_LocalInvocationID.x,row_start=gl_WorkGroupID.x*64,expert=plan[12+gl_WorkGroupID.y]&511u,chunk=(plan[12+gl_WorkGroupID.y]>>9)*32,count=sorted[expert*(p.kind+1)];if(count<4||chunk>=count)return;
+ coopmat<float16_t,gl_ScopeWorkgroup,64,64,gl_MatrixUseA> a;
+ coopmat<float16_t,gl_ScopeWorkgroup,64,32,gl_MatrixUseB> b;
+ coopmat<float,gl_ScopeWorkgroup,64,32,gl_MatrixUseAccumulator> accum=coopmat<float,gl_ScopeWorkgroup,64,32,gl_MatrixUseAccumulator>(0);
+ uint row=row_start+lane/4,local=lane%4;
+ for(uint k=0;k<p.cols;k+=64){uint group=row*(p.cols/128)+k/128;
+  if(p.encoding==2){
+   uint superblock=expert*p.stride+(group/32)*1570,codes=superblock+34+(group%32)*48;
+   float scale=q3_scale(superblock,group%32);
+   for(uint j=0;j<16;j++)tile[(lane/4)*72+local*16+j]=float16_t(q3_weight(codes,k%128+local*16+j,scale));
+  }else{
+   uint super=expert*p.stride+(group/32)*802,code=super+34+(group%32)*24,word=k%128/32+local/2,bit=(local%2)*16;uint mask=word_at(code+word*4),rank=bitCount(mask&((1u<<bit)-1u));for(uint j=0;j<word;j++)rank+=bitCount(word_at(code+j*4));uint lo=word_at(code+16),hi=word_at(code+20);float d=unpackHalf2x16(byte_at(super)|(byte_at(super+1)<<8)).x;int q=int(byte_at(super+2+group%32));if(q>=128)q-=256;float scale=hf(d*float(q));
+  for(uint j=0;j<16;j++){bool nonzero=((mask>>(bit+j))&1u)!=0;uint sign=(rank<32?lo>>rank:hi>>(rank-32))&1u;tile[(lane/4)*72+local*16+j]=float16_t(nonzero?(sign!=0?scale:-scale):0);rank+=nonzero?1:0;}
+  }
+  for(uint i=lane;i<32*64;i+=256){uint token=chunk+i/64;float value=0;if(token<count){uint slot=sorted[expert*(p.kind+1)+1+token];value=x[(p.split!=0?slot:slot/p.experts)*p.cols+k+i%64];}tile[64*72+(i/64)*72+i%64]=float16_t(value);}barrier();
+  coopMatLoad(a,tile,0,72,gl_CooperativeMatrixLayoutRowMajor);coopMatLoad(b,tile,64*72,72,gl_CooperativeMatrixLayoutColumnMajor);accum=coopMatMulAdd(a,b,accum);barrier();
+ }
+ coopmat<float16_t,gl_ScopeWorkgroup,64,32,gl_MatrixUseAccumulator> rounded=coopmat<float16_t,gl_ScopeWorkgroup,64,32,gl_MatrixUseAccumulator>(accum);coopMatStore(rounded,tile,0,64,gl_CooperativeMatrixLayoutColumnMajor);barrier();for(uint i=lane;i<64*32;i+=256){uint token=chunk+i/64;if(token<count){uint slot=sorted[expert*(p.kind+1)+1+token];y[slot*p.rows+row_start+i%64]=tile[i];}}
+}

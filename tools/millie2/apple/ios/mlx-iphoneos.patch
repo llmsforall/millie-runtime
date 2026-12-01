@@ -1,0 +1,92 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -55,7 +55,7 @@
+     "Building MLX for ${CMAKE_SYSTEM_PROCESSOR} processor on ${CMAKE_SYSTEM_NAME}"
+ )
+ 
+-if(${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
++if(APPLE)
+   if(${CMAKE_SYSTEM_PROCESSOR} MATCHES "x86_64")
+     if(NOT MLX_ENABLE_X64_MAC)
+       message(
+@@ -194,12 +194,12 @@
+     if(${CMAKE_OSX_DEPLOYMENT_TARGET} LESS 14.0)
+       message(FATAL_ERROR "MLX requires macOS >= 14.0")
+     endif()
+-    set(XCRUN_FLAGS "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
++    set(XCRUN_FLAGS "-mios-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+   endif()
+   execute_process(
+     COMMAND
+       zsh "-c"
+-      "echo \"__METAL_VERSION__\" | xcrun -sdk macosx metal ${XCRUN_FLAGS} -E -x metal -P - | tail -1 | tr -d '\n'"
++      "echo \"__METAL_VERSION__\" | xcrun -sdk iphoneos metal ${XCRUN_FLAGS} -E -x metal -P - | tail -1 | tr -d '\n'"
+     OUTPUT_VARIABLE MLX_METAL_VERSION COMMAND_ERROR_IS_FATAL ANY)
+   FetchContent_Declare(metal_cpp URL ${METAL_CPP_URL})
+   FetchContent_MakeAvailable(metal_cpp)
+--- a/mlx/backend/metal/kernels/CMakeLists.txt
++++ b/mlx/backend/metal/kernels/CMakeLists.txt
+@@ -26,10 +26,10 @@
+   endif()
+   if(NOT CMAKE_OSX_DEPLOYMENT_TARGET STREQUAL "")
+     set(METAL_FLAGS ${METAL_FLAGS}
+-                    "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
++                    "-mios-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+   endif()
+   add_custom_command(
+-    COMMAND xcrun -sdk macosx metal ${METAL_FLAGS} -c ${SRCFILE}
++    COMMAND xcrun -sdk iphoneos metal ${METAL_FLAGS} -c ${SRCFILE}
+             -I${PROJECT_SOURCE_DIR} -o ${TARGET}.air
+     DEPENDS ${SRCFILE} ${DEPS} ${BASE_HEADERS}
+     OUTPUT ${TARGET}.air
+@@ -174,7 +174,7 @@
+ 
+ add_custom_command(
+   OUTPUT ${MLX_METAL_PATH}/mlx.metallib
+-  COMMAND xcrun -sdk macosx metallib ${KERNEL_AIR} -o
++  COMMAND xcrun -sdk iphoneos metallib ${KERNEL_AIR} -o
+           ${MLX_METAL_PATH}/mlx.metallib
+   DEPENDS ${KERNEL_AIR}
+   COMMENT "Building mlx.metallib"
+--- a/mlx/transforms.cpp
++++ b/mlx/transforms.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ // Copyright © 2023-2024 Apple Inc.
+ #include <algorithm>
+ #include <deque>
+@@ -22,7 +23,7 @@
+ 
+ namespace mlx::core {
+ 
+-static constexpr int MAX_ACTIVE_TASKS = 10;
++static const int MAX_ACTIVE_TASKS = [] {const char* v=std::getenv("BENCH_MLX_ACTIVE_TASKS");return v?std::max(1,std::atoi(v)):2;}();
+ 
+ /* This class is only meant to be used in eval
+  * for synchronizing with the main thread. */
+--- a/mlx/backend/metal/allocator.cpp
++++ b/mlx/backend/metal/allocator.cpp
+@@ -224,6 +224,7 @@
+     return;
+   }
+   std::unique_lock lk(mutex_);
++  residency_set_.erase(buf);
+   active_memory_ -= buf->length();
+   num_resources_--;
+   lk.unlock();
+--- a/mlx/backend/metal/make_compiled_preamble.sh
++++ b/mlx/backend/metal/make_compiled_preamble.sh
+@@ -31,8 +31,11 @@
+ mkdir -p "$OUTPUT_DIR"
+ 
+ # Use the metal compiler to get a list of headers (with depth)
+-CCC="xcrun -sdk macosx metal -x metal"
+-HDRS=$( $CCC -I"$SRC_DIR" -I"$JIT_INCLUDES" -DMLX_METAL_JIT -E -P -CC -C -H "$INPUT_FILE" $CFLAGS -w 2>&1 1>/dev/null )
++CCC="xcrun -sdk iphoneos metal -x metal"
++HDRS=$( $CCC -I"$SRC_DIR" -I"$JIT_INCLUDES" -DMLX_METAL_JIT -E -P -CC -C -H "$INPUT_FILE" $CFLAGS -w 2>&1 1>/dev/null ) || {
++  printf '%s\n' "$HDRS" >&2
++  exit 1
++}
+ 
+ # Remove any included system frameworks (for MetalPerformancePrimitive headers)
+ HDRS=$(echo "$HDRS" | grep -v "Xcode")

@@ -1,0 +1,9 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint first_length,context,stride,parts;}p;
+shared float reduce[8];
+void main(){uint lane=gl_LocalInvocationID.x,row=gl_WorkGroupID.x;float m=-1.0/0.0;for(uint j=lane;j<p.stride;j+=256)m=max(m,x[row*p.stride+j]);m=subgroupMax(m);if(gl_SubgroupInvocationID==0)reduce[gl_SubgroupID]=m;barrier();m=reduce[0];for(uint j=1;j<8;j++)m=max(m,reduce[j]);float sum=0;for(uint j=lane;j<p.stride;j+=256)sum+=exp(x[row*p.stride+j]-m);sum=subgroupAdd(sum);barrier();if(gl_SubgroupInvocationID==0)reduce[gl_SubgroupID]=sum;barrier();sum=0;for(uint j=0;j<8;j++)sum+=reduce[j];for(uint j=lane;j<p.stride;j+=256)y[row*p.stride+j]=exp(x[row*p.stride+j]-m)/sum*4096.0;
+}

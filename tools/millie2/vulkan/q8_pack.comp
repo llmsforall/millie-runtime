@@ -1,0 +1,10 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=32) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) buffer Y {uint y[];};
+layout(binding=8,std140) uniform P {uint context;uint position;}p;
+shared uint bytes[272];
+void main(){uint lane=gl_LocalInvocationID.x,h=gl_WorkGroupID.x%2,t=gl_WorkGroupID.x/2;for(uint g=0;g<8;g++){float a=x[(t*2+h)*256+g*32+lane],amax=subgroupMax(abs(a)),d=amax/127.0,inv=d==0?0:1.0/d;uint bits=packHalf2x16(vec2(hf(d),0))&65535u;if(lane==0){bytes[g*34]=bits&255u;bytes[g*34+1]=bits>>8;}float v=a*inv;int q=int(sign(v)*floor(abs(v)+0.5));bytes[g*34+2+lane]=uint(q)&255u;}barrier();for(uint i=lane;i<68;i+=32)y[(h*p.context+p.position+t)*68+i]=bytes[4*i]|(bytes[4*i+1]<<8)|(bytes[4*i+2]<<16)|(bytes[4*i+3]<<24);}

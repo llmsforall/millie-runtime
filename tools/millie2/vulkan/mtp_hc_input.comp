@@ -1,0 +1,7 @@
+#version 450
+// Match the 128-lane down-projection weight layout without changing values.
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint tokens,cols;}p;
+void main(){uint i=gl_GlobalInvocationID.x;if(i>=p.tokens*p.cols)return;uint slot=i%p.cols;uint col=slot/2048*2048+(slot%128)*16+(slot/128)%16;y[i]=x[(i/p.cols)*p.cols+col];}

@@ -1,0 +1,21 @@
+#include "ternary/native-hexagon/Runtime.hpp"
+#include <sys/statvfs.h>
+static void exact_io(int fd,void*ptr,size_t bytes,uint64_t off,bool writing){auto*p=(uint8_t*)ptr;while(bytes){auto n=writing?pwrite(fd,p,bytes,off):pread(fd,p,bytes,off);if(n<0&&errno==EINTR)continue;if(n<=0)throw std::runtime_error("Direct ternary prepack IO");bytes-=n;p+=n;off+=n;}}
+int main(int argc,char**argv){try{
+ if(argc!=4)throw std::runtime_error("MODEL MANIFEST OUTPUT_PREFIX");using namespace millie_htp;
+ std::ifstream f(argv[2]);J manifest;f>>manifest;std::string prefix=argv[3],partial=prefix+".bin.partial";
+ if(access((prefix+".bin").c_str(),F_OK)==0||access((prefix+".json").c_str(),F_OK)==0||access(partial.c_str(),F_OK)==0)throw std::runtime_error("Preserve existing output");
+ int input=open(argv[1],O_RDONLY|O_CLOEXEC);struct stat st{};if(input<0||fstat(input,&st))throw std::runtime_error("Source model unavailable");
+ uint64_t total=0;for(unsigned layer=0;layer<48;layer++)for(auto suffix:{"gate_up_proj","down_proj"}){auto&t=manifest.at("tensors").at("model.language_model.layers."+std::to_string(layer)+".mlp.experts."+suffix);uint64_t bytes=t.at("nbytes");if(t.at("kind")!="ternary"||bytes%802)throw std::runtime_error("Source format");total+=bytes/802*1152;}
+ struct statvfs fs{};if(statvfs(prefix.substr(0,prefix.find_last_of('/')).c_str(),&fs)||uint64_t(fs.f_bavail)*fs.f_frsize<total)throw std::runtime_error("Insufficient space for native output bytes");
+ std::cerr<<J{{"available_bytes",uint64_t(fs.f_bavail)*fs.f_frsize},{"required_native_bytes",total},{"synthetic_disk_reserve_bytes",0}}.dump()<<std::endl;
+ int output=open(partial.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);if(output<0)throw std::runtime_error("Output exclusive create");Attention backend;J index={{"format","millie-native-tiled-q2-v1"},{"layout_backend","llama-b11887-htp-v81"},{"source_size",st.st_size},{"source_mtime",st.st_mtime},{"tensors",J::object()}};uint64_t cursor=0;auto start=Clock::now();
+ for(unsigned layer=0;layer<48;layer++)for(auto suffix:{"gate_up_proj","down_proj"}){
+  auto name="model.language_model.layers."+std::to_string(layer)+".mlp.experts."+suffix;auto&t=manifest.at("tensors").at(name);uint64_t source_bytes=t.at("nbytes"),source_offset=t.at("offset");auto shape=t.at("logical_shape").get<std::vector<uint32_t>>();std::vector<uint8_t>raw(source_bytes);exact_io(input,raw.data(),raw.size(),source_offset,false);auto packed=ternary_to_q2(raw.data(),raw.size(),4);std::vector<uint8_t>().swap(raw);std::vector<uint8_t>roundtrip(packed.size());
+  Context context;auto*w=ggml_new_tensor_3d(context.ctx,GGML_TYPE_Q2_0,shape[2],shape[1],shape[0]);if(ggml_nbytes(w)!=packed.size())throw std::runtime_error("Tensor bytes");context.allocate(backend.backend);ggml_backend_buffer_set_usage(context.buffer,GGML_BACKEND_BUFFER_USAGE_WEIGHTS);ggml_backend_tensor_set(w,packed.data(),0,packed.size());ggml_backend_tensor_get(w,roundtrip.data(),0,roundtrip.size());if(roundtrip!=packed)throw std::runtime_error("Native roundtrip changed weights");
+  exact_io(output,w->data,packed.size(),cursor,true);std::vector<uint8_t>readback(packed.size());exact_io(output,readback.data(),readback.size(),cursor,false);if(memcmp(readback.data(),w->data,readback.size()))throw std::runtime_error("File readback mismatch");if(fdatasync(output))throw std::runtime_error("Tensor sync");
+  index["tensors"][name]={{"offset",cursor},{"nbytes",packed.size()},{"source_offset",source_offset},{"source_nbytes",source_bytes},{"logical_shape",shape}};cursor+=packed.size();posix_fadvise(input,source_offset,source_bytes,POSIX_FADV_DONTNEED);posix_fadvise(output,0,cursor,POSIX_FADV_DONTNEED);
+  std::cerr<<J{{"tensor",name},{"written_bytes",cursor},{"seconds",seconds(start)}}.dump()<<std::endl;
+ }
+ if(cursor!=total||fsync(output)||close(output))throw std::runtime_error("Final bytes/sync");close(input);index["file_bytes"]=cursor;index["full_native_file_readback"]=true;std::ofstream meta(prefix+".json.partial");meta<<index.dump(2)<<std::endl;meta.close();if(!meta)throw std::runtime_error("Metadata write");if(rename(partial.c_str(),(prefix+".bin").c_str())||rename((prefix+".json.partial").c_str(),(prefix+".json").c_str()))throw std::runtime_error("Publication");return 0;
+}catch(const std::exception&e){std::cerr<<e.what()<<std::endl;return 1;}}

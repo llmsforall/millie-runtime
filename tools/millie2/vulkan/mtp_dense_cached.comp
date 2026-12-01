@@ -1,0 +1,27 @@
+#version 450
+// Share code words and scales across tokens without changing the scalar sum order.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint TOKENS=5;
+layout(constant_id=1) const uint COLS=2560;
+layout(constant_id=2) const uint KIND=3;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=1,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint rows,cols,tokens,kind;}p;
+void main(){uint lane=gl_SubgroupInvocationID,row=gl_GlobalInvocationID.x/32;if(row>=p.rows)return;
+ const uint width=KIND==4?16:8,tile=32*width,padded=(COLS+tile-1)/tile*tile;
+ float sums[TOKENS];for(uint t=0;t<TOKENS;t++)sums[t]=0;
+ for(uint group=0;group<(COLS+tile-1)/tile;group++){
+  uint logical_group=group*32+lane,words=KIND==4?3:2,at=(row*(padded/width)+logical_group)*words;
+  uint codes0=w[at],codes1=KIND==4?w[at+1]:0;float scale=uintBitsToFloat(w[at+words-1]);
+  for(uint j=0;j<width;j++){
+   uint logical=group*tile+lane*width+j;if(logical>=COLS)continue;
+   uint col=group*tile+j*32+lane,codes=j<8?codes0:codes1;float value=bf((float((codes>>((j%8)*4))&15u)-7.5)*scale);
+   for(uint t=0;t<TOKENS;t++)sums[t]+=value*x[t*padded+col];
+  }
+ }
+ for(uint t=0;t<TOKENS;t++){float sum=subgroupAdd(sums[t]);if(lane==0)y[t*p.rows+row]=bf(sum);}
+}

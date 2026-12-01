@@ -1,0 +1,7 @@
+#version 450
+// Arrange input values in the scalar decoder lane order.
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint tokens,cols,padded,kind;}p;
+void main(){uint i=gl_GlobalInvocationID.x;if(i>=p.tokens*p.padded)return;uint width=p.kind==4?16:8,tile=32*width,slot=i%p.padded,col=slot/tile*tile+(slot%32)*width+(slot/32)%width;y[i]=col<p.cols?x[i/p.padded*p.cols+col]:0;}

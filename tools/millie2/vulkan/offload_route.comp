@@ -1,0 +1,13 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "math.glsl"
+layout(local_size_x=32) in;
+layout(binding=0,std430) readonly buffer L {float logits[];};
+layout(binding=1,std430) readonly buffer Selected {uint selected[];};
+layout(binding=2,std430) writeonly buffer I {uint ids[];};
+layout(binding=3,std430) writeonly buffer W {float weights[];};
+layout(binding=8,std140) uniform P {uint stride;}p;
+void main(){if(gl_LocalInvocationID.x!=0)return;uint t=gl_WorkGroupID.x;float chosen[10];float sum=0,largest=logits[t*p.stride+selected[t*20]];
+ for(uint j=0;j<10;j++){ids[t*10+j]=selected[t*20+j*2+1];chosen[j]=exp(logits[t*p.stride+selected[t*20+j*2]]-largest);sum+=chosen[j];}
+ for(uint j=0;j<10;j++)weights[t*10+j]=bf(chosen[j]/sum);
+}

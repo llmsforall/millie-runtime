@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer K {uvec4 keys[];};
+layout(binding=1,std430) readonly buffer V {uvec4 vals[];};
+layout(binding=2,std430) readonly buffer Plan {uint plan[];};
+layout(binding=3,std430) writeonly buffer Bank {uvec4 bank[];};
+layout(binding=8,std140) uniform P {uint context,start,count;} p;
+void main(){
+ uint i=gl_WorkGroupID.x;
+ if(i>=p.count)return;
+ uint block=plan[p.start+2u*i],slot=plan[p.start+2u*i+1u];
+ for(uint j=gl_LocalInvocationID.x;j<136u;j+=128u){
+  uint head=j/68u,word=j%68u,src=(head*p.context+block*4u)*17u+word;
+  bank[slot*272u+j]=keys[src];bank[slot*272u+136u+j]=vals[src];
+ }
+}

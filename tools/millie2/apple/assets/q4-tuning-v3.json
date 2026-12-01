@@ -1,0 +1,11 @@
+{
+  "10240x320": {
+    "kernel": "native_q4_mv_rows2",
+    "group": 128,
+    "rows_per_warp": 2
+  },
+  "320x10240": {
+    "kernel": "native_q4_mv_1_scale_load",
+    "group": 32
+  }
+}

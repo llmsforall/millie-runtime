@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "math.glsl"
+#include "yarn.glsl"
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=1,std430) buffer Tail {float tail[];};
+layout(binding=2,std430) readonly buffer W {float w[];};
+layout(binding=3,std430) writeonly buffer Keys {uint keys[];};
+layout(binding=8,std140) uniform P {uint position;}p;
+shared float sums[8],normalized[128];
+void main(){
+ uint lane=gl_LocalInvocationID.x;
+ if(lane<128)tail[(p.position%4)*128+lane]=x[512+lane];
+ if(p.position%4!=3)return;
+ float pooled=0,sum=0;
+ if(lane<128){
+  for(uint t=0;t<3;t++)pooled+=tail[t*128+lane];
+  pooled+=x[512+lane];pooled=bf(pooled*.25);
+  sum+=pooled*pooled;
+ }
+ sum=subgroupAdd(sum);
+ if(gl_SubgroupInvocationID==0)sums[gl_SubgroupID]=sum;
+ barrier();
+ float total=0;for(uint j=0;j<8;j++)total+=sums[j];
+ float inv=inversesqrt(total/128.0+1e-6);
+ if(lane<128)normalized[lane]=bf(pooled*inv*(w[lane]+1.0));
+ barrier();
+ if(lane>=128)return;
+ float value=normalized[lane];
+ if(lane<64){
+  uint j=lane%32;
+  precise float angle=float(p.position-3)*rotary_frequency(j);vec2 trig=rotary_trig(angle);float cs=bf(trig.x),sn=bf(trig.y),v=normalized[j],q=normalized[j+32];
+  value=lane<32?bf(bf(v*cs)-bf(q*sn)):bf(bf(q*cs)+bf(v*sn));
+ }
+ uint bits=floatBitsToUint(value)>>16u;
+  uint other=subgroupShuffleXor(bits,1u);
+  if((lane&1u)==0u)keys[(p.position/4)*64+lane/2u]=bits|(other<<16u);
+}

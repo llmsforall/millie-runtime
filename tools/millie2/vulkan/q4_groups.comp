@@ -1,0 +1,11 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=3,std430) writeonly buffer Y {uint16_t y[];};
+layout(binding=8,std140) uniform P {uint groups;}p;
+uint byte_at(uint i){return (w[i/4]>>((i%4)*8))&255u;}
+void main(){uint g=gl_GlobalInvocationID.x;if(g>=p.groups)return;uint s=g/32*290,local=g%32;float d=unpackHalf2x16(byte_at(s)|(byte_at(s+1)<<8)).x;int q=int(byte_at(s+2+local));if(q>=128)q-=256;y[g*5]=uint16_t(packHalf2x16(vec2(hf(d*float(q)),0))&65535u);for(uint j=0;j<4;j++){uint at=s+34+local*8+j*2;y[g*5+1+j]=uint16_t(byte_at(at)|(byte_at(at+1)<<8));}}

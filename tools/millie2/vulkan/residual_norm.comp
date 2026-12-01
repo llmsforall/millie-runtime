@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=1,std430) readonly buffer W {float w[];};
+layout(binding=2,std430) readonly buffer Injection {float injection[];};
+layout(binding=3,std430) readonly buffer Update {float update[];};
+layout(binding=4,std430) writeonly buffer Residual {float residual[];};
+layout(binding=5,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint rows,cols,weights,shift;}p;
+shared float sums[8];
+float value_at(uint row,uint col){return bf(x[row*p.cols+col]+bf(injection[row]*update[col]));}
+void main(){uint row=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;float sum=0;
+ for(uint j=lane;j<p.cols;j+=256){float v=value_at(row,j);sum+=v*v;}
+ sum=subgroupAdd(sum);if(gl_SubgroupInvocationID==0)sums[gl_SubgroupID]=sum;barrier();
+ float total=0;for(uint j=0;j<8;j++)total+=sums[j];float inv=inversesqrt(total/float(p.cols)+1e-6);
+ for(uint j=lane+256*gl_WorkGroupID.y;j<p.cols;j+=256*gl_NumWorkGroups.y){float v=value_at(row,j);residual[row*p.cols+j]=v;y[row*p.cols+j]=bf(v*inv*(w[(row*p.cols+j)%p.weights]+float(p.shift)));}
+}

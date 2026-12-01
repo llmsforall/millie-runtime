@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint TOKENS=5;
+layout(constant_id=1) const uint COLS=0;
+layout(constant_id=2) const uint KIND=0;
+layout(binding=0,std430) readonly buffer W {float w[];};
+layout(binding=1,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint rows,cols,tokens,kind;}p;
+void main(){
+ uint lane=gl_SubgroupInvocationID,row=gl_GlobalInvocationID.x/32,first=gl_WorkGroupID.y*TOKENS;
+ uint cols=COLS==0?p.cols:COLS,kind=KIND==0?p.kind:KIND;
+ if(row>=p.rows)return;
+ float sums[TOKENS];[[unroll]]for(uint t=0;t<TOKENS;t++)sums[t]=0;
+ // Keep the single-token reduction order, sharing packed-weight decoding.
+ for(uint g=lane/2;g<cols/16;g+=16){
+  [[unroll]]for(uint j=0;j<8;j++){
+   uint col=g*16+(lane%2)*8+j;float value=w[row*cols+(col/256)*256+(col%8)*32+(col%256)/8];
+   [[unroll]]for(uint t=0;t<TOKENS;t++)sums[t]+=value*x[(first+t)*cols+(col/256)*256+(col%8)*32+(col%256)/8];
+  }
+ }
+ [[unroll]]for(uint t=0;t<TOKENS;t++){float sum=subgroupAdd(sums[t]);if(lane==0)y[(first+t)*p.rows+row]=bf(sum);}
+}

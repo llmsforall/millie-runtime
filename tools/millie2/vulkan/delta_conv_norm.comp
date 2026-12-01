@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=1,std430) readonly buffer W {float w[];};
+layout(binding=2,std430) buffer S {float state[];};
+layout(binding=3,std430) writeonly buffer C {float conv[];};
+layout(binding=4,std430) writeonly buffer N {float normalized[];};
+layout(binding=5,std430) writeonly buffer GB {float gb[];};
+layout(binding=6,std430) readonly buffer A {float alog[];};
+layout(binding=7,std430) readonly buffer B {float bias[];};
+layout(binding=8,std140) uniform P {uint combined;}p;
+// Each channel owns its history entries; normalization stays within a subgroup.
+// Preserve BF16 convolution boundaries before the F32 query/key reduction.
+float convolve(uint i){float s=0;for(uint t=0;t<3;t++)s+=bf(state[t*10240+i]*w[i*4+t]);s+=bf(x[i]*w[i*4+3]);s=bf(s);float v=bf(s*bf(sigmoid(s)));state[i]=state[10240+i];state[10240+i]=state[20480+i];state[20480+i]=x[i];conv[i]=v;return v;}
+void main(){uint group=gl_WorkGroupID.x,lane=gl_SubgroupInvocationID;
+ if(group<8){uint head=group*4+gl_SubgroupID;float values[4],ss=0;for(uint j=0;j<4;j++){values[j]=convolve(head*128+lane+j*32);ss+=values[j]*values[j];}float inv=inversesqrt(subgroupAdd(ss)+1e-6);if(head<16)inv/=sqrt(128.0);for(uint j=0;j<4;j++)normalized[head*128+lane+j*32]=values[j]*inv;}
+ else if(group<56)convolve(4096+(group-8)*128+gl_LocalInvocationID.x);
+ else if(p.combined!=0&&gl_LocalInvocationID.x<48){uint i=gl_LocalInvocationID.x;float z=x[16384+i]+bias[i],sp=max(z,0)+log(1+exp(-abs(z)));gb[i]=exp(-exp(alog[i])*sp);gb[48+i]=sigmoid(x[16448+i]);}
+}

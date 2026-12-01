@@ -1,0 +1,6 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {uint y[];};
+layout(binding=8,std140) uniform P {uint start,count,blocks;}p;
+void main(){uint i=gl_GlobalInvocationID.x,t=gl_WorkGroupID.y;if(i>=p.count)return;float score=-1.0/0.0;if(i<(p.start+t+1)/4){score=0;for(uint h=0;h<4;h++)score+=max(x[(t*4+h)*p.blocks+i],0);score/=sqrt(128.0);}uint at=(t*p.count+i)*2;y[at]=floatBitsToUint(score);y[at+1]=i;}

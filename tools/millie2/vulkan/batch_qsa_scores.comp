@@ -1,0 +1,8 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Q {float q[];};
+layout(binding=2,std430) readonly buffer K {uint keys[];};
+layout(binding=3,std430) writeonly buffer Y {uint y[];};
+layout(binding=8,std140) uniform P {uint start,count;}p;
+float index_value(uint i){return uintBitsToFloat((keys[i/2u] >> (16u*(i%2u))) << 16u);}
+void main(){uint i=gl_GlobalInvocationID.x,t=gl_WorkGroupID.y;if(i>=p.count)return;float score=-1.0/0.0;uint blocks=(p.start+t+1)/4;if(i<blocks){score=0;for(uint h=0;h<4;h++){float a=0,b=0;for(uint j=0;j<64;j++){a=fma(q[t*512+h*128+j],index_value(i*128+j),a);b=fma(q[t*512+h*128+64+j],index_value(i*128+64+j),b);}score+=max(a+b,0);}score/=sqrt(128.0);}uint at=(t*p.count+i)*2;y[at]=floatBitsToUint(score);y[at+1]=i;}

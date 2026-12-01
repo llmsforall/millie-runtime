@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Dots {float x[];};
+layout(binding=1,std430) writeonly buffer Scores {float scores[];};
+layout(binding=8,std140) uniform Params {uint blocks,rows;} p;
+void main(){
+ uint block=gl_GlobalInvocationID.x,row=gl_WorkGroupID.y;
+ if(block>=p.blocks)return;
+ float score=0;
+ for(uint head=0;head<4;head++)score+=max(x[(row*4u+head)*p.blocks+block],0);
+ scores[row*p.blocks+block]=score/sqrt(128.0);
+}

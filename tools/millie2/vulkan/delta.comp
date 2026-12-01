@@ -1,0 +1,12 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer QK {float qk[];};
+layout(binding=1,std430) readonly buffer V {float value[];};
+layout(binding=2,std430) readonly buffer GB {float gb[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=4,std430) buffer State {float state[];};
+void main(){uint lane=gl_SubgroupInvocationID,dv=gl_GlobalInvocationID.x/32,h=gl_GlobalInvocationID.y,hk=h/3;if(dv>=128||h>=48)return;float s[4],kv=0;
+ for(uint j=0;j<4;j++){uint k=lane*4+j,at=(h*128+dv)*128+k;s[j]=state[at]*gb[h];kv+=s[j]*qk[2048+hk*128+k];}kv=subgroupAdd(kv);float d=(value[4096+h*128+dv]-kv)*gb[48+h],outv=0;
+ for(uint j=0;j<4;j++){uint k=lane*4+j,at=(h*128+dv)*128+k;s[j]+=qk[2048+hk*128+k]*d;state[at]=s[j];outv+=s[j]*qk[hk*128+k];}outv=subgroupAdd(outv);if(lane==0)y[h*128+dv]=outv;
+}

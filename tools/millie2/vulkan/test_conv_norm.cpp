@@ -1,0 +1,8 @@
+#include "Graph.hpp"
+#include <cmath>
+#include <iostream>
+using namespace millie_vk;
+int main(int argc,char**argv){try{if(argc!=2)throw std::runtime_error("Usage: test-conv-norm SHADERS");Graph g(0);g.kernel("reference",std::string(argv[1])+"/delta_prepare.spv");g.kernel("candidate",std::string(argv[1])+"/delta_conv_norm.spv");auto x=g.floats(10240),w=g.floats(40960),state=g.floats(30720),conv=g.floats(10240),norm=g.floats(4096);std::vector<float> xv(10240),wv(40960),sv(30720),cv(10240),nv(4096),rs,rc,rn;
+ for(int kind=0;kind<3;kind++)for(int steps:{1,2,3,100}){for(size_t i=0;i<xv.size();i++)xv[i]=sin(float(i)*.013f)*(kind==0?0:kind==1?1e-5f:.7f);for(size_t i=0;i<wv.size();i++)wv[i]=cos(float(i)*.017f)*.4f;for(size_t i=0;i<sv.size();i++)sv[i]=sin(float(i)*.019f)*.1f;g.upload(x,xv.data(),xv.size()*4);g.upload(w,wv.data(),wv.size()*4);
+ for(int candidate=0;candidate<2;candidate++){g.upload(state,sv.data(),sv.size()*4);g.begin();for(int step=0;step<steps;step++){if(candidate)g.dispatch("candidate",{x,w,state,conv,norm},{},56);else{g.dispatch("reference",{x,w,state,conv},{0,10240},80);g.dispatch("reference",{conv,conv,conv,norm},{1},8);}}g.finish();std::vector<float>ss(30720);g.download(state,ss.data(),ss.size()*4);g.download(conv,cv.data(),cv.size()*4);g.download(norm,nv.data(),nv.size()*4);if(!candidate){rs=ss;rc=cv;rn=nv;}else if(ss!=rs||cv!=rc||nv!=rn)throw std::runtime_error("State or output changed");std::cout<<"kind="<<kind<<" steps="<<steps<<" fused="<<candidate<<" us="<<g.execute_seconds*1e6/steps<<std::endl;}}
+ return 0;}catch(const std::exception&e){std::cerr<<e.what()<<std::endl;return 1;}}

@@ -1,0 +1,35 @@
+{
+  "10240x320": {
+    "kernel": "native_q4_mv_lanes4",
+    "group": 128,
+    "lanes": 4
+  },
+  "12288x2560": {
+    "kernel": "native_q4_mv_rows2",
+    "group": 128,
+    "rows_per_warp": 2
+  },
+  "16480x2560": {
+    "kernel": "native_q4_mv_rows2",
+    "group": 128,
+    "rows_per_warp": 2
+  },
+  "2560x6144": {
+    "kernel": "native_q4_mv_rows2",
+    "group": 64,
+    "rows_per_warp": 2
+  },
+  "2560x640": {
+    "kernel": "native_q4_mv_lanes4",
+    "group": 64,
+    "lanes": 4
+  },
+  "320x10240": {
+    "kernel": "native_q4_mv_ushort",
+    "group": 64
+  },
+  "4x10240": {
+    "kernel": "native_q4_mv_ushort",
+    "group": 32
+  }
+}

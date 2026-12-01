@@ -1,0 +1,20 @@
+#version 450
+// Each subgroup handles one residual stream. Tokens share weight loads,
+// but retain the scalar accumulation, BF16 rounding, and stream reduction.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint TOKENS=5;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=1,std430) readonly buffer X {float x[];};
+layout(binding=2,std430) readonly buffer N {float normalized[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=4,std430) writeonly buffer I {float injection[];};
+layout(binding=8,std140) uniform P {uint depth,cols,kind,stride;}p;
+shared float contribution[4*TOKENS];
+void main(){uint first=gl_WorkGroupID.y*TOKENS,col=gl_WorkGroupID.x,stream=gl_SubgroupID,lane=gl_SubgroupInvocationID,row=stream*p.depth+col;float sums[TOKENS];for(uint t=0;t<TOKENS;t++)sums[t]=0;
+ for(uint g=lane;g<p.cols/16;g+=32)for(uint j=0;j<16;j++){uint col=(g/32)*512+j*32+g%32,at=row*512+col;float value=uintBitsToFloat(((w[at/2]>>((at%2)*16))&65535u)<<16);for(uint t=0;t<TOKENS;t++)sums[t]+=value*x[(first+t)*544+col];}
+ for(uint t=0;t<TOKENS;t++){float sum=subgroupAdd(sums[t]);if(lane==0)contribution[t*4+stream]=bf(bf(sigmoid(bf(sum)))*normalized[(first+t)*p.depth*4+row]);}barrier();
+ if(gl_LocalInvocationID.x==0)for(uint t=0;t<TOKENS;t++){float value=0;for(uint j=0;j<4;j++)value+=contribution[t*4+j];y[(first+t)*p.depth+col]=bf(value*.25);if(col<4)injection[(first+t)*4+col]=x[(first+t)*544+512+col];}
+}

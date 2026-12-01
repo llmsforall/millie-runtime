@@ -1,0 +1,26 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer Pdata {float prob[];};
+layout(binding=2,std430) readonly buffer V {uint vals[];};
+layout(binding=3,std430) writeonly buffer Out {float result[];};
+layout(binding=4,std430) readonly buffer I {uint ids[];};
+layout(binding=8,std140) uniform P {uint first_length,context,stride,parts,gathered;}p;
+shared float16_t ah[16*72],al[16*72],bh[64*24];shared float values[16*16];
+uint vb(uint at){return (vals[at/4]>>((at%4)*8))&255u;}
+float vval(uint base,uint j){uint at=base+(j/32)*34;float d=unpackHalf2x16(vb(at)|(vb(at+1)<<8)).x;int v=int(vb(at+2+j%32));if(v>=128)v-=256;return float(v)*d;}
+// Split with an explicit bit mask so the residual retains the discarded bits.
+float round_half(float v){return abs(v)<0.00006103515625?0:uintBitsToFloat(floatBitsToUint(v)&0xffffe000u);}
+void main(){uint lane=gl_LocalInvocationID.x,col=gl_WorkGroupID.x%16*16,part=gl_WorkGroupID.x/16,kvhead=gl_WorkGroupID.y,t=gl_WorkGroupID.z,len=p.first_length+t,count=len>2048?2048+len%4:len;
+ coopmat<float16_t,gl_ScopeWorkgroup,16,64,gl_MatrixUseA> a,c;
+ coopmat<float16_t,gl_ScopeWorkgroup,64,16,gl_MatrixUseB> b;
+ coopmat<float,gl_ScopeWorkgroup,16,16,gl_MatrixUseAccumulator> acc=coopmat<float,gl_ScopeWorkgroup,16,16,gl_MatrixUseAccumulator>(0);
+ coopmat<float,gl_ScopeWorkgroup,16,16,gl_MatrixUseAccumulator> cross=coopmat<float,gl_ScopeWorkgroup,16,16,gl_MatrixUseAccumulator>(0);
+ for(uint k=part*256;k<min((part+1)*256,count);k+=64){for(uint i=lane;i<16*64;i+=64){uint head=i/64,at=k+i%64;float v=head<12&&at<count?prob[(t*24+kvhead*12+head)*p.stride+at]:0;float high=round_half(v);ah[(i/64)*72+i%64]=float16_t(high);al[(i/64)*72+i%64]=float16_t((v-high)*256.0);}
+ for(uint i=lane;i<64*16;i+=64){uint at=k+i/16;float v=0;if(at<count){uint token=p.gathered!=0?at:(len>2048?ids[t*2051+at]:at);v=vval((((p.gathered!=0?t*2:0)+kvhead)*p.context+token)*272,col+i%16);}bh[(i/16)*24+i%16]=float16_t(v);}barrier();
+ coopMatLoad(a,ah,0,72,gl_CooperativeMatrixLayoutRowMajor);coopMatLoad(c,al,0,72,gl_CooperativeMatrixLayoutRowMajor);coopMatLoad(b,bh,0,24,gl_CooperativeMatrixLayoutRowMajor);acc=coopMatMulAdd(a,b,acc);cross=coopMatMulAdd(c,b,cross);barrier();}
+ acc=acc+cross*(1.0/256.0);coopMatStore(acc,values,0,16,gl_CooperativeMatrixLayoutRowMajor);barrier();for(uint i=lane;i<12*16;i+=64)result[((t*24+kvhead*12+i/16)*p.parts+part)*256+col+i%16]=values[i]/4096.0;
+}

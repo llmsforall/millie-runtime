@@ -1,0 +1,6 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint parts;}p;
+void main(){uint j=gl_GlobalInvocationID.x,h=gl_GlobalInvocationID.y;if(j>=256)return;float largest=-1.0/0.0;for(uint i=0;i<p.parts;i++)largest=max(largest,x[(h*p.parts+i)*257+256]);float sum=0,value=0;for(uint i=0;i<p.parts;i++){float w=exp(x[(h*p.parts+i)*257+256]-largest);sum+=w;value+=x[(h*p.parts+i)*257+j]*w;}y[h*256+j]=value/sum;}

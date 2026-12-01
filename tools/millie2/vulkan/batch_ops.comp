@@ -1,0 +1,31 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "math.glsl"
+#include "yarn.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer A {float a[];};
+layout(binding=1,std430) readonly buffer B {float b[];};
+layout(binding=2,std430) readonly buffer C {float c[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint op,n,k,m,offset,stride,pos,flag;}p;
+void main(){uint i=gl_GlobalInvocationID.x,t=gl_GlobalInvocationID.y;if(i>=p.n)return;uint at=t*p.n+i;float v=0;
+ if(p.op==0)v=a[t*(p.stride==0?p.k:p.stride)+p.offset+i%p.k];
+ if(p.op==2){float x=bf(a[t*p.stride+i]/4);v=bf(x*bf(sigmoid(x)));}
+ if(p.op==3)v=bf(sigmoid(a[at]));
+ if(p.op==4)v=bf(a[at]+bf(b[t*4+i/p.k]*c[t*p.k+i%p.k]));
+ if(p.op==6){uint e=i/p.k,j=i%p.k;float g=hf(a[t*p.n*2+e*p.k*2+j]),u=hf(a[t*p.n*2+e*p.k*2+p.k+j]);v=hf(hf(g*hf(sigmoid(g)))*u);}
+ if(p.op==7){float s=0;for(uint e=0;e<p.m;e++)s+=hf(a[(t*p.m+e)*p.n+i])*b[t*p.m+e];v=bf(s);}
+ if(p.op==8)v=bf(bf(a[at]*bf(sigmoid(a[at])))*b[at]);
+ if(p.op==9)v=bf(a[at]+bf(b[at]*bf(sigmoid(c[t*(p.stride==0?1:p.stride)+p.offset]))));
+ if(p.op==12){float s=0;for(uint j=0;j<p.m;j++)s+=bf(a[(t*p.m+j)*p.n+i]*b[(t*p.m+j)*p.n+i]);v=bf(s/float(p.m));}
+ if(p.op==13)v=bf(2*bf(sigmoid(bf(a[t*p.stride+p.offset+i]/4))));
+ if(p.op==14){uint col=i%p.k,base=t*p.n+i-col;if(col>=64)v=a[at];else{uint j=col%32;precise float angle=float(p.pos+t)*rotary_frequency(j);vec2 trig=rotary_trig(angle);float cs=bf(trig.x),sn=bf(trig.y),x=a[base+j],z=a[base+j+32];v=col<32?bf(bf(x*cs)-bf(z*sn)):bf(bf(z*cs)+bf(x*sn));}}
+ if(p.op==15)v=hf(a[at]);
+ if(p.op==16)v=a[t*p.n*2+(i/p.k)*(2*p.k)+p.offset+i%p.k];
+ if(p.op==17)v=bf(a[at]*bf(sigmoid(b[at])));
+ if(p.op==18)v=bf(bf(a[t*p.n*2+i]*bf(sigmoid(a[t*p.n*2+i])))*a[t*p.n*2+p.n+i]);
+ if(p.op==19){float s=0;for(uint j=0;j<p.m;j++)s+=a[j*p.k+at];v=bf(s);}
+ // Preserve the separate sigmoid and product BF16 boundaries before summing streams.
+ if(p.op==20){float s=0;for(uint j=0;j<p.m;j++)s+=bf(bf(sigmoid(a[(t*p.m+j)*p.n+i]))*b[(t*p.m+j)*p.n+i]);v=bf(s/float(p.m));}
+ y[at]=v;
+}

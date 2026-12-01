@@ -1,0 +1,96 @@
+{
+  "synthetic_mathematical_unit_only": true,
+  "never_used_as_model_prompt": true,
+  "CPU_einsum_no_Mac_GPU": true,
+  "bitwise_Triton_equivalence_not_claimed": true,
+  "bytes": 7412096,
+  "sha256": "0249375e99593a80c718e823e9938700e0866d26b90baddf3aec0672853ff43f",
+  "tensors": [
+    {
+      "name": "q",
+      "shape": [
+        1,
+        17,
+        16,
+        128
+      ],
+      "offset_bytes": 0,
+      "bytes": 139264
+    },
+    {
+      "name": "k",
+      "shape": [
+        1,
+        17,
+        16,
+        128
+      ],
+      "offset_bytes": 139264,
+      "bytes": 139264
+    },
+    {
+      "name": "v",
+      "shape": [
+        1,
+        17,
+        48,
+        128
+      ],
+      "offset_bytes": 278528,
+      "bytes": 417792
+    },
+    {
+      "name": "log_decay",
+      "shape": [
+        17,
+        48
+      ],
+      "offset_bytes": 696320,
+      "bytes": 3264
+    },
+    {
+      "name": "beta",
+      "shape": [
+        17,
+        48
+      ],
+      "offset_bytes": 699584,
+      "bytes": 3264
+    },
+    {
+      "name": "state",
+      "shape": [
+        1,
+        48,
+        128,
+        128
+      ],
+      "offset_bytes": 702848,
+      "bytes": 3145728
+    },
+    {
+      "name": "expected_output",
+      "shape": [
+        1,
+        17,
+        48,
+        128
+      ],
+      "offset_bytes": 3848576,
+      "bytes": 417792
+    },
+    {
+      "name": "expected_state",
+      "shape": [
+        1,
+        48,
+        128,
+        128
+      ],
+      "offset_bytes": 4266368,
+      "bytes": 3145728
+    }
+  ],
+  "device_relative_L2_tolerance": 0.02,
+  "device_max_abs_tolerance": 0.05
+}

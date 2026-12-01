@@ -1,0 +1,6 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint parts;}p;
+void main(){uint j=gl_GlobalInvocationID.x,h=gl_WorkGroupID.y,t=gl_WorkGroupID.z;if(j>=256)return;float v=0;for(uint i=0;i<p.parts;i++)v+=x[((t*24+h)*p.parts+i)*256+j];y[(t*24+h)*256+j]=v;}

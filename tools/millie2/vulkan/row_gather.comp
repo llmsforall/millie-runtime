@@ -1,0 +1,17 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=1,std430) readonly buffer Rows {uint pairs[];};
+layout(binding=3,std430) writeonly buffer Out {float y[];};
+layout(binding=8,std140) uniform P {uint columns;uint first;uint count;uint kind;}p;
+uint byte_at(uint i){return(w[i/4]>>((i%4)*8))&255u;}
+uint word_at(uint i){uint a=w[i/4],s=(i%4)*8;return s==0?a:(a>>s)|(w[i/4+1]<<(32-s));}
+float scale_at(uint s,uint g){float d=unpackHalf2x16(byte_at(s)|(byte_at(s+1)<<8)).x;int q=int(byte_at(s+2+g));if(q>=128)q-=256;return hf(d*float(q));}
+void main(){uint entry=gl_WorkGroupID.x;if(entry>=p.count)return;uint row=pairs[2*(p.first+entry)],output_offset=pairs[2*(p.first+entry)+1];for(uint j=gl_LocalInvocationID.x;j<p.columns;j+=128){uint i=row*p.columns+j;float v;
+ if(p.kind==1){uint g=i/16,c=i%16,s=(g/32)*290,code=(byte_at(s+34+(g%32)*8+c/2)>>((c%2)*4))&15;v=(float(code)-7.5)*scale_at(s,g%32);}
+ else if(p.kind==2){uint group=i/128,within_group=i%128,superblock=(group/32)*546;uint bit=(byte_at(superblock+34+(group%32)*16+within_group/8)>>(within_group%8))&1u;v=(float(bit)-0.5)*scale_at(superblock,group%32);}
+ else{uint g=i/128,z=i%128,s=(g/32)*802,c=s+34+(g%32)*24,m=word_at(c+(z/32)*4),bit=z%32;v=0;if(((m>>bit)&1u)!=0){uint rank=bitCount(m&((1u<<bit)-1u));for(uint t=0;t<z/32;t++)rank+=bitCount(word_at(c+t*4));bool positive=((byte_at(c+16+rank/8)>>(rank%8))&1u)!=0;v=(positive?1.0:-1.0)*scale_at(s,g%32);}}
+ y[output_offset+j]=bf(v);
+}}

@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Pdata {float data[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=4,std430) buffer State {float state[];};
+layout(binding=8,std140) uniform P {uint tokens;}p;
+layout(buffer_reference,std430,buffer_reference_align=4) buffer F {float v;};
+float16_t high(const in F b,const in uint bc[2],const in uint c[2]){return float16_t(hf(b.v));}
+float16_t low(const in F b,const in uint bc[2],const in uint c[2]){return float16_t(hf((b.v-hf(b.v))*256));}
+shared float stored_state[4096],temporary[512];
+shared float16_t sh[4096],sl[4096],dh[512],dl[512];
+#define ACC(M,N) coopmat<float,gl_ScopeWorkgroup,M,N,gl_MatrixUseAccumulator>
+#define A(M,K) coopmat<float16_t,gl_ScopeWorkgroup,M,K,gl_MatrixUseA>
+#define B(K,N) coopmat<float16_t,gl_ScopeWorkgroup,K,N,gl_MatrixUseB>
+// Keep the low components scaled during half conversion; retain FP32 state.
+#define PRODUCT(dst,ah,al,bh,bl,M,N) { ACC(M,N) cross=ACC(M,N)(0); dst=coopMatMulAdd(ah,bh,dst); cross=coopMatMulAdd(al,bh,cross); cross=coopMatMulAdd(ah,bl,cross); dst=dst+cross*(1.0/256.0); ACC(M,N) tail=ACC(M,N)(0); tail=coopMatMulAdd(al,bl,tail);dst=dst+tail*(1.0/65536.0); }
+void main(){uint lane=gl_LocalInvocationID.x,dv=gl_WorkGroupID.x*32,h=gl_WorkGroupID.y;
+ ACC(32,128) s;coopMatLoad(s,state,(h*128+dv)*128,128,gl_CooperativeMatrixLayoutRowMajor);
+ tensorViewNV<2,false,1,0> transpose=createTensorViewNV(2,false,1,0);
+ tensorLayoutNV<2,gl_CooperativeMatrixClampModeConstantNV> lm=createTensorLayoutNV(2,gl_CooperativeMatrixClampModeConstantNV),la=createTensorLayoutNV(2,gl_CooperativeMatrixClampModeConstantNV);
+ lm=setTensorLayoutDimensionNV(lm,16,128);lm=setTensorLayoutStrideNV(lm,128,1);
+ la=setTensorLayoutDimensionNV(la,16,16);la=setTensorLayoutStrideNV(la,16,1);
+ for(uint chunk=0;chunk<(p.tokens+15)/16;chunk++){
+  uint base=(chunk*48+h)*8464;
+  coopMatStore(s,stored_state,0,128,gl_CooperativeMatrixLayoutRowMajor);barrier();
+  for(uint i=lane;i<4096;i+=128){float v=stored_state[i],hi=hf(v);sh[i]=float16_t(hi);sl[i]=float16_t(hf((v-hi)*256));}barrier();
+  A(32,128) shi,slo;coopMatLoad(shi,sh,0,128,gl_CooperativeMatrixLayoutRowMajor);coopMatLoad(slo,sl,0,128,gl_CooperativeMatrixLayoutRowMajor);
+  B(128,16) wh,wl;coopMatLoadTensorNV(wh,data,base,lm,transpose,high);coopMatLoadTensorNV(wl,data,base,lm,transpose,low);
+  ACC(32,16) projected=ACC(32,16)(0);PRODUCT(projected,shi,slo,wh,wl,32,16)
+  coopMatStore(projected,temporary,0,16,gl_CooperativeMatrixLayoutRowMajor);barrier();
+  for(uint i=lane;i<512;i+=128){float v=data[base+2048+(i%16)*128+dv+i/16]-temporary[i],hi=hf(v);dh[i]=float16_t(hi);dl[i]=float16_t(hf((v-hi)*256));}barrier();
+  A(32,16) dhi,dlo;coopMatLoad(dhi,dh,0,16,gl_CooperativeMatrixLayoutRowMajor);coopMatLoad(dlo,dl,0,16,gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoadTensorNV(wh,data,base+6144,lm,transpose,high);coopMatLoadTensorNV(wl,data,base+6144,lm,transpose,low);
+  ACC(32,16) outv=ACC(32,16)(0);PRODUCT(outv,shi,slo,wh,wl,32,16)
+  coopMatStore(outv,temporary,0,16,gl_CooperativeMatrixLayoutRowMajor);barrier();
+  for(uint i=lane;i<512;i+=128)temporary[i]*=data[base+8448+i%16];barrier();
+  coopMatLoad(outv,temporary,0,16,gl_CooperativeMatrixLayoutRowMajor);
+  B(16,16) ah,al;coopMatLoadTensorNV(ah,data,base+8192,la,transpose,high);coopMatLoadTensorNV(al,data,base+8192,la,transpose,low);PRODUCT(outv,dhi,dlo,ah,al,32,16)
+  coopMatStore(outv,temporary,0,16,gl_CooperativeMatrixLayoutRowMajor);barrier();
+  for(uint i=lane;i<512;i+=128){uint t=chunk*16+i%16;if(t<p.tokens)y[t*6144+h*128+dv+i/16]=temporary[i];}
+  B(16,128) kh,kl;coopMatLoadTensorNV(kh,data,base+4096,lm,high);coopMatLoadTensorNV(kl,data,base+4096,lm,low);
+  ACC(32,128) delta=ACC(32,128)(0);PRODUCT(delta,dhi,dlo,kh,kl,32,128)
+  s=s*data[base+8463]+delta;
+  barrier();
+ }
+ coopMatStore(s,state,(h*128+dv)*128,128,gl_CooperativeMatrixLayoutRowMajor);
+}

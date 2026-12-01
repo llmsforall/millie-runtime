@@ -1,0 +1,17 @@
+#version 450
+// Cache aligned code words and precomputed scales for exact small batches.
+#extension GL_GOOGLE_include_directive : require
+#include "math.glsl"
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=3,std430) writeonly buffer Y {uint y[];};
+layout(binding=8,std140) uniform P {uint rows,cols,padded,kind;}p;
+uint byte_at(uint i){return (w[i/4]>>((i%4)*8))&255u;}
+uint word_at(uint i){uint shift=(i%4)*8;return shift==0?w[i/4]:(w[i/4]>>shift)|(w[i/4+1]<<(32-shift));}
+void main(){uint i=(gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x)*128+gl_LocalInvocationID.x,width=p.kind==4?16:8,words=p.kind==4?3:2;if(i>=p.rows*p.padded/width)return;
+ uint row=i/(p.padded/width),col=i%(p.padded/width)*width;if(col>=p.cols){for(uint j=0;j<words;j++)y[i*words+j]=0;return;}
+ uint group=(row*p.cols+col)/16,base=group/32*290,at=base+34+(group%32)*8;float scale;
+ if(p.kind==4){base=group*10;at=base+2;scale=unpackHalf2x16(byte_at(base)|(byte_at(base+1)<<8)).x;}
+ else{float d=unpackHalf2x16(byte_at(base)|(byte_at(base+1)<<8)).x;int q=int(byte_at(base+2+group%32));if(q>=128)q-=256;scale=hf(d*float(q));at+=(col%16)/2;}
+ y[i*words]=word_at(at);if(p.kind==4)y[i*words+1]=word_at(at+4);y[i*words+words-1]=floatBitsToUint(scale);
+}

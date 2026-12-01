@@ -1,0 +1,50 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_bfloat16 : require
+#include "math.glsl"
+layout(local_size_x=128,local_size_x_id=1) in;
+layout(constant_id=0) const uint WARPS=4;
+layout(constant_id=2) const uint KIND=3;
+layout(constant_id=3) const uint WSTRIDE=128;
+layout(binding=0,std430) readonly buffer W {uint w[];};
+layout(binding=1,std430) readonly buffer X {float x[];};
+layout(binding=3,std430) writeonly buffer Y {float y[];};
+layout(binding=8,std140) uniform P {uint rows,cols,tokens,splits;}p;
+shared bfloat16_t weights[WARPS*16*WSTRIDE];
+shared bfloat16_t inputs[16*128];
+shared float results[WARPS*16*16];
+uint byte_at(uint at){return (w[at/4]>>((at%4)*8))&255u;}
+uint word_at(uint at){uint shift=(at%4)*8;return shift==0?w[at/4]:(w[at/4]>>shift)|(w[at/4+1]<<(32-shift));}
+void main(){
+ uint lane=gl_LocalInvocationID.x,warp=gl_SubgroupID,first=gl_WorkGroupID.x*(WARPS*16);
+ coopmat<bfloat16_t,gl_ScopeSubgroup,16,32,gl_MatrixUseA> a;
+ coopmat<bfloat16_t,gl_ScopeSubgroup,32,16,gl_MatrixUseB> b;
+ coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> accum=coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0);
+ uint chunk=((p.cols+p.splits*128-1)/(p.splits*128))*128;
+ for(uint k=gl_WorkGroupID.z*chunk;k<min(p.cols,(gl_WorkGroupID.z+1)*chunk);k+=128){
+  for(uint group=lane;group<WARPS*16*8;group+=WARPS*32){
+   uint row=group/8,col=(group%8)*16;float scale=0;uint low=0,high=0;
+   if(first+row<p.rows&&k+col<p.cols){uint index=(first+row)*(p.cols/16)+(k+col)/16,base=(index/32)*290;
+    if(KIND==3){float d=unpackHalf2x16(byte_at(base)|(byte_at(base+1)<<8)).x;int q=int(byte_at(base+2+index%32));if(q>=128)q-=256;scale=hf(d*float(q));}
+    uint at=base+34+(index%32)*8;
+    if(KIND==4){base=index*10;at=base+2;scale=unpackHalf2x16(byte_at(base)|(byte_at(base+1)<<8)).x;}
+    low=word_at(at);high=word_at(at+4);
+   }
+   for(uint j=0;j<8;j++){weights[row*WSTRIDE+col+j]=bfloat16_t(bf((float((low>>(j*4))&15u)-7.5)*scale));weights[row*WSTRIDE+col+j+8]=bfloat16_t(bf((float((high>>(j*4))&15u)-7.5)*scale));}
+  }
+  for(uint i=lane;i<16*128;i+=WARPS*32){uint token=i/128,col=i%128;inputs[i]=bfloat16_t(token<p.tokens&&k+col<p.cols?x[token*p.cols+k+col]:0);}
+  barrier();
+  for(uint part=0;part<4;part++){
+   coopMatLoad(a,weights,warp*16*WSTRIDE+part*32,WSTRIDE,gl_CooperativeMatrixLayoutRowMajor);
+   coopMatLoad(b,inputs,part*32,128,gl_CooperativeMatrixLayoutColumnMajor);
+   accum=coopMatMulAdd(a,b,accum);
+  }
+  barrier();
+ }
+ coopMatStore(accum,results,warp*16*16,16,gl_CooperativeMatrixLayoutRowMajor);barrier();
+ for(uint i=lane;i<WARPS*16*16;i+=WARPS*32){uint row=i/16,token=i%16;if(first+row<p.rows&&token<p.tokens)y[(gl_WorkGroupID.z*p.tokens+token)*p.rows+first+row]=p.splits>1?results[i]:bf(results[i]);}
+}
