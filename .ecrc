@@ -1,5 +1,5 @@
 {
-  "Exclude": ["^\\.gitmodules$", "stb_image\\.h"],
+  "Exclude": ["^\\.gitmodules$", "^tools/millie2/apple/assets/chunk-gdn-unit\\.f32$", "stb_image\\.h"],
   "Disable": {
     "IndentSize": true
   }

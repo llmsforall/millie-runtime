@@ -229,7 +229,7 @@ static void dequantize_tiled_weight_to_fp16_task_millie_q4_a8_direct(const tiled
             HVX_Vector scale = q < 2 ? s0 : s1;
             hvx_vmem(dst+(q*4+0)*64)=millie_q4_half_values(Q6_V_lo_W(Q6_Wh_vunpack_Vb(Q6_V_lo_W(low))),scale);
             hvx_vmem(dst+(q*4+1)*64)=millie_q4_half_values(Q6_V_lo_W(Q6_Wh_vunpack_Vb(Q6_V_hi_W(low))),scale);
-            hvx_vmem(dst+(q*4+2)*64)=millie_q4_half_values(Q6_V_lo_W(Q6_Wh_vunpack_Vb(Q6_V_lo_W(high))),scale); 
+            hvx_vmem(dst+(q*4+2)*64)=millie_q4_half_values(Q6_V_lo_W(Q6_Wh_vunpack_Vb(Q6_V_lo_W(high))),scale);
             hvx_vmem(dst+(q*4+3)*64)=millie_q4_half_values(Q6_V_lo_W(Q6_Wh_vunpack_Vb(Q6_V_hi_W(high))),scale);
         }
     }

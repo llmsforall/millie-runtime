@@ -350,7 +350,7 @@ A Model::attention(const A&x,int i){auto&st=states[i];auto base=P+"layers."+std:
  auto v=mx::reshape(lin(x,p+".v_proj"),{2,256});
  measure("projections_ms",{q,qg[1],k,v});
  auto query=kvRotate(q,256);markDecode("sparse_query_stages",{x,qg[0],normalizedQuery,q,query});
- 
+
  auto keys=mx::reshape(kvPack(kvRotate(k,256)),{2,1,272});
  auto values=mx::reshape(kvPack(kvRotate(v,64)),{2,1,272});
  measure("pack_rotate_ms",{query,keys,values});

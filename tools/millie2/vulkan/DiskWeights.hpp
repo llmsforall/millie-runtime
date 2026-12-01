@@ -131,7 +131,7 @@ public:
     if(found==pages.end()){
      std::unique_ptr<Page>page;while(pages.size()>=capacity){auto victim=ages.back();page=std::move(pages.at(victim).page);ages.pop_back();pages.erase(victim);}
      if(!page){void*address;if(!free_pages.empty()){address=free_pages.back();free_pages.pop_back();}else{if(next_page>=capacity)throw std::runtime_error("Disk cache slot accounting failed");address=(uint8_t*)arena+(next_page++)*page_bytes;}page=std::make_unique<Page>(address);}auto raw=page.get();ages.push_front(index);pages.emplace(index,Entry{std::move(page),ages.begin()});fresh.push_back(index);misses++;
-     
+
 #ifdef __linux__
      if(run.count&&(run.first+run.count!=index||run.count==run.pages.size()))flush_run();
      if(!run.count)run.first=index;

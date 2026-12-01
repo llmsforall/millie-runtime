@@ -81,7 +81,7 @@ V Model::batchHC(const A&x,const std::string&p,bool inject){
 A Model::batchPle(const A&x,const std::vector<int>&tokens){
   int n=int(tokens.size());using Key=std::pair<std::string,uint64_t>;
   std::vector<std::vector<Key>> keys;std::map<Key,std::future<std::vector<uint8_t>>> reads;
-  
+
   for(int token:tokens){history.push_back(token);int ts[3]={token,248044,248044};for(int j=1;j<=2;j++){int idx=int(history.size())-1-j;if(idx>=0&&std::find(history.begin()+idx,history.end()-1,248044)==history.end()-1)ts[j]=history[idx];}
    std::vector<Key> selected;
    for(int order:{2,3}){uint64_t z=uint64_t(ts[0])*mult[0];for(int j=1;j<order;j++)z^=uint64_t(ts[j])*mult[j];for(int h=(order-2)*8;h<(order-1)*8;h++){uint64_t id=z%vsizes[h]+offsets[h];auto it=std::upper_bound(shards.begin(),shards.end(),std::make_pair(id,std::string(1,char(127))));if(it==shards.begin())throw std::runtime_error("PLE shard");--it;Key key={it->second,id-it->first};selected.push_back(key);if(!reads.count(key))reads.emplace(key,w.io.submit([this,key]{auto d=w.layouts.at(key.first);uint64_t cols=d["logical_shape"][1],sw=d["super_weights"],sb=d["super_bytes"],flat=key.second*cols,first=flat/sw,last=(flat+cols+sw-1)/sw;return w.read(key.first,first*sb,(last-first)*sb);}));}}
@@ -443,7 +443,7 @@ A Model::batchMoe(const A&x,int i,const A&admission,PrefillReads reads){
  }else if(matrix){
   // Read immutable expert buffers directly: no full temporary weight-bank copy.
   V pieces;std::vector<int>restore;
-  
+
   std::vector<int> execution;for(int e=0;e<expertCount;e++)if(counts[e])execution.push_back(e);
   std::stable_sort(execution.begin(),execution.end(),[&](int a,int b){return counts[a]>counts[b];});
   for(int first=0;first<int(execution.size());first+=16){

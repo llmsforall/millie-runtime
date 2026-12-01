@@ -155,7 +155,7 @@ int main(int argc,char**argv){try{
  while(output.size()<count){
   pending=have_pending?carried_pending:pick(logits);have_pending=false;if(eos(pending))break;
   if(!warm_phase_started&&output.size()>=32){auto capture_start=Clock::now();warm_phases_before=model.runtime.phases;warm_phase_started=true;warm_phase_first_output=output.size();warm_phase_first_round=rounds.size();warm_phase_capture_seconds=seconds(capture_start);}
-  
+
   if(rounds.size()==8)masks_before=thread_masks();
   unsigned k=speculative?std::min(draft_depth,count-unsigned(output.size())-1):0;auto round=Clock::now();auto tick=Clock::now();double draft_seconds=0;std::vector<uint32_t>input{pending};MTP::Checkpoint first;uint32_t position=model.position;
   std::unique_ptr<AdmissionAffinity> generation_main_pin;
