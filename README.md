@@ -7,9 +7,12 @@ The runtime also uses custom quantization formats for Millie's weights and suppo
 
 ## Millie 2
 
-For desktop inference, extract the runtime archive for your platform and
-download one complete model directory. Once the model repositories are public,
-you can use the Hugging Face CLI from the extracted runtime directory:
+Download the complete [Millie 2 Q3](https://huggingface.co/llmsforall/Millie-2-Q3) or
+[Millie 2 Ternary](https://huggingface.co/llmsforall/Millie-2-Ternary) model directory.
+Each includes its matching multi-token prediction (MTP) head.
+
+For desktop inference, extract the runtime archive for your platform. To download
+Q3 with the Hugging Face CLI, run this from the extracted runtime directory:
 
 ```sh
 hf download llmsforall/Millie-2-Q3 --local-dir ./models/Millie-2-Q3
@@ -44,7 +47,7 @@ the [REDMAGIC first run](tools/millie2/README.md#redmagic-android).
 ## Millie 1.1
 
 1. Download the archive for your platform from [Releases](https://github.com/llmsforall/millie-runtime/releases) and extract it.
-2. Download `Millie-1.1-35B-A3B-Ternary.gguf` from [Hugging Face](https://huggingface.co/llmsforall/Millie-1.1-35B-A3B-Ternary).
+2. Download `Millie-1.1-35B-A3B-Ternary.gguf` from [Millie 1.1 Ternary on Hugging Face](https://huggingface.co/llmsforall/Millie-1.1-35B-A3B-Ternary).
 3. Open a terminal in the extracted runtime folder and run:
 
 ```sh
@@ -70,6 +73,13 @@ bounded number of experts resident per layer. Low-memory mode currently
 requires Apple Metal. See [low-memory setup](docs/hot-experts.md).
 
 Prefer to build it yourself? See [build instructions](docs/build-millie.md).
+
+## Millie 1
+
+The original Millie 35B-A3B models are available in three sizes on Hugging Face:
+[7 GB](https://huggingface.co/llmsforall/Millie-35B-A3B-7GB),
+[9 GB](https://huggingface.co/llmsforall/Millie-35B-A3B-9GB), and
+[11 GB](https://huggingface.co/llmsforall/Millie-35B-A3B-11GB).
 
 ## More information
 
