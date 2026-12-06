@@ -41,6 +41,14 @@ inline void chatMetadata(httplib::Server& server, const std::string& alias,
     });
 }
 
+inline int completionBudget(const Json& body, int maximum) {
+    const char* field = body.contains("max_tokens") ? "max_tokens" : "max_completion_tokens";
+    const Json value = body.value(field, Json(256u));
+    if (!value.is_number_unsigned() || value.get<uint64_t>() == 0 || value.get<uint64_t>() > static_cast<uint64_t>(maximum))
+        throw std::invalid_argument(std::string(field) + " must be in 1.." + std::to_string(maximum));
+    return value.get<int>();
+}
+
 inline bool prepareThinking(Json& body) {
     if (!body.value("stream", false)) throw std::invalid_argument("Millie chat requires stream=true");
     bool thinking = body.value("thinking_budget", 0) > 0
@@ -70,8 +78,9 @@ bool streamTextReply(httplib::DataSink& sink, const std::string& requestId, cons
         send(chunk({{"role", "assistant"}}));
         ChatStream parser(requestId, thinking, tools, [&](Json delta) { send(chunk(std::move(delta))); });
         auto usage = generate([&](const std::string& text) { parser.feed(text); });
-        parser.feed("", true);
-        auto reason = parser.hasCalls() ? "tool_calls" : usage.completion == maxTokens ? "length" : "stop";
+        const bool atLimit = usage.completion == maxTokens;
+        parser.feed("", true, atLimit);
+        auto reason = atLimit ? "length" : parser.hasCalls() ? "tool_calls" : "stop";
         auto finished = chunk(Json::object(), reason);
         finished["usage"] = {{"prompt_tokens", usage.prompt}, {"completion_tokens", usage.completion},
                              {"total_tokens", usage.prompt + usage.completion},

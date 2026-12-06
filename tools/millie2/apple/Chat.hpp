@@ -87,7 +87,7 @@ public:
         : thinking(think), tools(std::move(definitions)), completionId(std::move(id)), emit(std::move(callback)) {}
     bool inThinking()const{return thinking;}
     bool hasCalls()const{return callIndex>0;}
-    void feed(const std::string& bytes,bool final=false) {
+    void feed(const std::string& bytes,bool final=false, bool truncated=false) {
         pending+=bytes;
         for(;;) {
             const std::string marker=thinking?"</think>":"<tool_call>";
@@ -97,7 +97,7 @@ public:
                 pending.erase(0,at);
                 if(thinking){pending.erase(0,marker.size());thinking=false;continue;}
                 auto end=pending.find("</tool_call>");
-                if(end==std::string::npos){if(final)throw std::runtime_error("Incomplete generated tool call");return;}
+                if(end==std::string::npos){if(final && !truncated)throw std::runtime_error("Incomplete generated tool call");return;}
                 tool(pending.substr(0,end+12));pending.erase(0,end+12);continue;
             }
             size_t hold=0;
@@ -107,7 +107,7 @@ public:
             // A BPE token may end partway through a Unicode codepoint.
             count=utf8Prefix(pending,count);
             if(count){emit({{thinking?"reasoning_content":"content",pending.substr(0,count)}});pending.erase(0,count);}
-            if(final&&!pending.empty())throw std::runtime_error("Incomplete UTF-8 output");
+            if(final&&!truncated&&!pending.empty())throw std::runtime_error("Incomplete UTF-8 output");
             return;
         }
     }

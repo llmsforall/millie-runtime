@@ -62,8 +62,8 @@ int main(int argc, char **argv) {
                 const bool thinking = millie2::prepareThinking(body);
                 const auto tools = body.value("tools", Json::array());
                 auto ids = tokenizer.encode(millie2::render(body, chatTemplate));
-                const int maxTokens = body.value("max_tokens", 256);
-                if (maxTokens < 1 || maxTokens > 4096 || ids.empty()
+                const int maxTokens = millie2::completionBudget(body, 4096);
+                if (ids.empty()
                     || ids.size() + maxTokens > size_t(context)) {
                     throw std::invalid_argument("Invalid prompt or output budget");
                 }

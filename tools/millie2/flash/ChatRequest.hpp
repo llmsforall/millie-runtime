@@ -66,9 +66,7 @@ inline Json chatRequest(const Json &body) {
         else throw std::invalid_argument("Unsupported role or misplaced system message");
     }
     if(turns.empty())throw std::invalid_argument("Expected a user message");
-    const auto budget=body.value("max_tokens",Json(256u));
-    if(!budget.is_number_unsigned() || budget.get<uint64_t>()<1 || budget.get<uint64_t>()>1048576)throw std::invalid_argument("max_tokens must be in 1..1048576");
-    const int max=budget.get<int>();
+    const int max=completionBudget(body,1048576);
     const auto extra=body.value("vllm_xargs",Json::object());
     const auto limit=body.value("thinking_budget",extra.value("thinking_budget",Json(0)));
     if(!limit.is_number_integer() || limit<0 || limit>1048576)
