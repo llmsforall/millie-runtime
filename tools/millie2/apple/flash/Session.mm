@@ -313,6 +313,12 @@ struct Sequence {
             }
         }
     }
+#else
+    if (_bf16Prefill && NSProcessInfo.processInfo.physicalMemory >= (24ULL << 30)) {
+        env[@"PHONE_RETAIN_WEIGHTS"]=@"1";
+        env[@"PHONE_BF16_HC_PROJECT"]=@"1";
+        env[@"PHONE_SHORT_PREFILL_EXPERTS"]=@"1";
+    }
 #endif
     if(_bf16Prefill){
         env[@"PHONE_PREFILL_READ"]=@"4";
@@ -339,6 +345,9 @@ struct Sequence {
     _cache=cache.fileSystemRepresentation;
     if(env[@"PHONE_FLASH_ONE_EXEMPT"])_cache/="bias1.5-one-exempt";
     if(_bf16Prefill)_cache/="bf16-wide-v1";
+#if !TARGET_OS_IOS
+    if(env[@"PHONE_BF16_HC_PROJECT"])_cache/="bf16-project-v1";
+#endif
     if(env[@"PHONE_VISIBLE_QSA"])_cache/="qsa-mask-v2";
     if (NSString *residents = env[@"PHONE_FLASH_RESIDENTS"])
         _cache /= std::string("resident") + residents.UTF8String;
