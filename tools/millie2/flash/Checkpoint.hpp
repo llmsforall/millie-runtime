@@ -70,10 +70,34 @@ public:
     }
 };
 using Ages=std::array<int32_t,40*256>;
+inline void discardSnapshot(const fs::path &path){
+    // A snapshot is flat. Remove its four owned files explicitly, including
+    // any subset left behind by a process interrupted during a write.
+    for(const char *name:{"sequence","ages","tokens","sha256"}){
+#ifdef _WIN32
+        if(!DeleteFileW((path/name).c_str())){
+            const auto error=GetLastError();
+            if(error!=ERROR_FILE_NOT_FOUND && error!=ERROR_PATH_NOT_FOUND)
+                throw std::system_error(error,std::system_category(),"Removing Flash checkpoint file");
+        }
+#else
+        fs::remove(path/name);
+#endif
+    }
+#ifdef _WIN32
+    if(!RemoveDirectoryW(path.c_str())){
+        const auto error=GetLastError();
+        if(error!=ERROR_FILE_NOT_FOUND && error!=ERROR_PATH_NOT_FOUND)
+            throw std::system_error(error,std::system_category(),"Removing Flash checkpoint directory");
+    }
+#else
+    fs::remove(path);
+#endif
+}
 inline void save(llama_context *ctx,const fs::path &slot,const Tokens &ids,size_t pos){
     fs::create_directories(slot);
     const auto work=slot/"writing",current=slot/"current",prior=slot/"previous";
-    fs::remove_all(work);fs::create_directory(work);
+    discardSnapshot(work);fs::create_directory(work);
     Ages ages;
     if(!millie_flash_router_state(ages.data(),ages.size(),int(pos),false))
         throw std::runtime_error("Flash router position differs from prompt position");
@@ -87,7 +111,7 @@ inline void save(llama_context *ctx,const fs::path &slot,const Tokens &ids,size_
     write("ages",ages.data(),sizeof(ages));write("tokens",ids.data(),pos*sizeof(llama_token));
     const auto sum=fileDigest(work/"sequence")+fileDigest(work/"ages")+fileDigest(work/"tokens");
     write("sha256",sum.data(),sum.size());
-    if(fs::exists(current)){fs::remove_all(prior);fs::rename(current,prior);}
+    if(fs::exists(current)){discardSnapshot(prior);fs::rename(current,prior);}
     fs::rename(work,current);
 }
 struct Candidate {fs::path path;size_t length;};
