@@ -3,6 +3,10 @@
 #include "cpp-httplib/httplib.h"
 #include <filesystem>
 #include <iostream>
+#include <condition_variable>
+#include <cstdlib>
+#include <mutex>
+#include <thread>
 
 namespace millie2 {
 inline std::string readText(const std::filesystem::path &path) {
@@ -30,6 +34,21 @@ inline std::vector<std::string> readTokenBytes(const std::filesystem::path& toke
 
 inline void chatMetadata(httplib::Server& server, const std::string& alias,
                          const std::string& digest, int context, const Json& runtime = Json::object()) {
+    if (const char* origin = std::getenv("MILLIE_CORS_ORIGIN"); origin && *origin) {
+        const std::string allowed(origin);
+        if (allowed.find_first_of("\r\n") != std::string::npos || allowed == "*")
+            throw std::invalid_argument("Expected one CORS origin");
+        server.set_default_headers({{"Access-Control-Allow-Origin", allowed}});
+        server.Options(R"(/v1/(models|chat/completions))", [allowed](const httplib::Request& req, httplib::Response& res) {
+            if (req.get_header_value("Origin") != allowed) {
+                res.status = 403;
+                return;
+            }
+            res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            res.set_header("Access-Control-Allow-Headers", "Authorization, Content-Type");
+            res.status = 204;
+        });
+    }
     server.set_payload_max_length(32 * 1024 * 1024);
     server.Get("/health", [](const auto &, auto &response) { respond(response, {{"status", "ok"}}); });
     server.Get("/v1/models", [alias](const auto &, auto &response) {
@@ -57,6 +76,32 @@ inline bool prepareThinking(Json& body) {
     return thinking;
 }
 
+// The HTTP writer owns the sink again before the first token or final event.
+class PrefillKeepalive {
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool stopped = false;
+    std::thread worker;
+public:
+    explicit PrefillKeepalive(httplib::DataSink& sink) : worker([this, &sink] {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (!wake.wait_for(lock, std::chrono::seconds(15), [this] { return stopped; })) {
+            constexpr char comment[] = ": keepalive\n\n";
+            if (!sink.write(comment, sizeof(comment) - 1)) break;
+        }
+    }) {}
+    void stop() {
+        if (!worker.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopped = true;
+        }
+        wake.notify_one();
+        worker.join();
+    }
+    ~PrefillKeepalive() { stop(); }
+};
+
 struct ChatUsage {
     size_t prompt, completion, cached;
 };
@@ -77,7 +122,12 @@ bool streamTextReply(httplib::DataSink& sink, const std::string& requestId, cons
     try {
         send(chunk({{"role", "assistant"}}));
         ChatStream parser(requestId, thinking, tools, [&](Json delta) { send(chunk(std::move(delta))); });
-        auto usage = generate([&](const std::string& text) { parser.feed(text); });
+        PrefillKeepalive keepalive(sink);
+        auto usage = generate([&](const std::string& text) {
+            keepalive.stop();
+            parser.feed(text);
+        });
+        keepalive.stop();
         const bool atLimit = usage.completion == maxTokens;
         parser.feed("", true, atLimit);
         auto reason = atLimit ? "length" : parser.hasCalls() ? "tool_calls" : "stop";

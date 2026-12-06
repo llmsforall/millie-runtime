@@ -20,7 +20,8 @@ Q3 with the Hugging Face CLI, run this from the extracted runtime directory:
 hf download llmsforall/Millie-2-Q3 --local-dir ./models/Millie-2-Q3
 ```
 
-Start the server from that directory:
+Start the server from that directory. On Windows, use PowerShell and run
+`py .\bin\millie-chat.py .\models\Millie-2-Q3`. On macOS or Linux, run:
 
 ```sh
 bin/millie-chat ./models/Millie-2-Q3

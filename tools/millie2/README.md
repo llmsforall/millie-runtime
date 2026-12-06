@@ -116,6 +116,14 @@ already-running chat server `vllm`.
 
 ### Server options
 
+For a browser client, pass its exact origin to the launcher, for example
+`--cors-origin http://localhost:3000`. Browser access is opt-in. Streaming
+chat accepts `max_completion_tokens` as an alias for `max_tokens`. If both
+are supplied, `max_tokens` takes precedence. When generation reaches the
+limit, the final event reports `finish_reason: "length"`. During a long
+prefill, the server sends an SSE keep-alive comment every 15 seconds.
+
+
 On Linux, the Vulkan default uses native sparse selection. To
 stream the attention cache, run the launcher with `--attention streamed`
 and `--kv host`. The model processes the full prompt, then uses lookahead

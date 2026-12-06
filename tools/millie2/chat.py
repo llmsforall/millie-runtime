@@ -75,7 +75,21 @@ def main():
         parser.add_argument("--gpu-budget-mib", type=int, help="Vulkan allocation budget in MiB")
     elif system != "Darwin":
         parser.error("The packaged chat server supports macOS, Linux and Windows.")
+    parser.add_argument("--cors-origin", help="allow a browser client from this exact HTTP or HTTPS origin")
     args = parser.parse_args()
+    if args.cors_origin is not None:
+        from urllib.parse import urlsplit
+        origin = args.cors_origin
+        try:
+            url = urlsplit(origin)
+            port = url.port
+            if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+                    or origin != f"{url.scheme}://{url.netloc}" or not origin.isascii()
+                    or any(ord(c) <= 32 or ord(c) == 127 or c in "*\\," for c in origin)):
+                raise ValueError()
+        except ValueError:
+            parser.error("--cors-origin requires one HTTP or HTTPS origin, such as http://localhost:3000")
+        os.environ["MILLIE_CORS_ORIGIN"] = origin
     model_dir = args.model_dir.resolve()
     first = model_dir / "Millie-2-Flash-preview-00001-of-00008.gguf"
     if first.is_file() or (model_dir / "flash-router.bin").is_file() or any(model_dir.glob("Millie-2-Flash-preview-*-of-00008.gguf")):
