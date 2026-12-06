@@ -17,12 +17,23 @@
 
 namespace millie_apple {
 
+// Owned by a serial chat session. A model is reused only when restoring
+// an explicit checkpoint for the same weights and expert configuration.
+struct WarmSession {
+    std::unique_ptr<nm::Model> model;
+    std::filesystem::path weights, assets, prefix;
+    int residents = 0;
+    float bias = 0;
+    std::optional<millie2::Checkpoint> checkpoint;
+};
+
 inline nm::J generate(const std::filesystem::path &modelPath,
                       const std::filesystem::path &resources,
                       const std::filesystem::path &scratchParent,
                       const nm::J &request,
                       const std::function<void(const char *)> &progress = [](const char *) {},
-                      const std::function<void(int)> &emitToken = [](int) {}) {
+                      const std::function<void(int)> &emitToken = [](int) {},
+                      WarmSession *warm = nullptr) {
     const auto quant = request.value("quant", std::string("q3"));
     if (quant != "q3" && quant != "ternary") {
         throw std::runtime_error("quant must be q3 or ternary");
@@ -56,8 +67,8 @@ inline nm::J generate(const std::filesystem::path &modelPath,
         throw std::runtime_error("Prefix reuse requires stream_attention");
     }
     const int maxTokens = request.value("max_tokens", 8);
-    if (maxTokens < 1 || maxTokens > 4096) {
-        throw std::runtime_error("max_tokens must be between 1 and 4096");
+    if (maxTokens < 0 || maxTokens > 4096 || (maxTokens == 0 && saveName.empty() && prefixName.empty())) {
+        throw std::runtime_error("max_tokens must be between 1 and 4096, or zero when saving a prefix");
     }
     if (!std::filesystem::is_regular_file(modelPath)) {
         throw std::runtime_error("Missing Millie 2 GGUF at " + modelPath.string());
@@ -149,12 +160,24 @@ inline nm::J generate(const std::filesystem::path &modelPath,
         throw std::runtime_error("load_prefix_expert_bias requires a saved prefix");
     if (prefixBias != expertBias && !saveName.empty())
         throw std::runtime_error("Saving a mixed expert-bias prefix is unsupported");
-    nm::Model model(modelPath.string(), assets.string(), residents, prefixBias, true, false, false);
+    WarmSession local;
+    auto &session = warm ? *warm : local;
+    const bool reuseModel = session.model && !prefixName.empty() && session.weights == modelPath &&
+                            session.assets == assets && session.residents == residents && session.bias == prefixBias;
+    if (!reuseModel) {
+        session = {};
+        session.weights = modelPath;
+        session.assets = assets;
+        session.residents = residents;
+        session.bias = prefixBias;
+        session.model = std::make_unique<nm::Model>(modelPath.string(), assets.string(), residents, prefixBias, true, false, false);
+    }
+    auto &model = *session.model;
     if (model.w.manifest.at("model_sha256") != policy.at("model_sha256")) {
         throw std::runtime_error("Sampling policy and model identity differ");
     }
 #if TARGET_OS_IOS || defined(MILLIE_MAC_CHAT)
-    if (!ternary) {
+    if (!ternary && !reuseModel) {
         model.decodeReuseIDs = true;
         installQ3ExpertDecodeLanes(model, assets.string(), std::stoi(getenv("Q3_EXPERT_UP_LANES")),
                                    std::stoi(getenv("Q3_EXPERT_DOWN_LANES")));
@@ -206,7 +229,12 @@ inline nm::J generate(const std::filesystem::path &modelPath,
             throw std::runtime_error("Incompatible saved prefix format");
         }
 
-        auto state = millie2::loadBenchmarkState((source / "state.safetensors").string(), identity);
+        const auto state = warm && session.prefix == source && session.checkpoint
+            ? *session.checkpoint : millie2::loadBenchmarkState((source / "state.safetensors").string(), identity);
+        if (warm && maxTokens == 0) {
+            session.prefix = source;
+            session.checkpoint = state;
+        }
         loadedPrefixTokens = state.history.size();
         if (loadedPrefixTokens > prompt.size() ||
             !std::equal(state.history.begin(), state.history.end(), prompt.begin())) {
@@ -277,8 +305,12 @@ inline nm::J generate(const std::filesystem::path &modelPath,
                 FixedKV::copy((std::filesystem::path(kv->working) / file).string(), (stage / "kv" / file).string());
             }
         }
-        millie2::saveBenchmarkState((stage / "state.safetensors").string(),
-                                    millie2::checkpoint(model, logits), identity);
+        auto saved = millie2::checkpoint(model, logits);
+        millie2::saveBenchmarkState((stage / "state.safetensors").string(), saved, identity);
+        if (warm && maxTokens == 0) {
+            session.prefix = destination;
+            session.checkpoint = std::move(saved);
+        }
         const nm::J metadata = {
             {"complete", true}, {"format", kv->disk ? "fixed-prefix-q8-v1" : "fixed-prefix-memory-v1"}, {"recurrent_core_math", "native-source-v1"},
             {"tokens", savePrefixTokens}, {"kv_profile", kvProfile.json()}, {"resident_blocks", kv->logical},
@@ -315,8 +347,14 @@ inline nm::J generate(const std::filesystem::path &modelPath,
     const auto thermalBefore = profileDecode ? NSProcessInfo.processInfo.thermalState : NSProcessInfoThermalStateNominal;
     const auto decodeStart = std::chrono::steady_clock::now();
     std::vector<int> tokens;
+    const int thinkingBudget=request.value("thinking_budget",0);
+    const int closeToken=request.value("thinking_close_token",-1);
+    bool thinking=thinkingBudget>0 && closeToken>=0,forcedClose=false;
     for (int i = 0; i < maxTokens; ++i) {
-        auto token = sampler.next(logits);
+        forcedClose |= thinking && i>=thinkingBudget;
+        auto token = thinking && forcedClose ? closeToken : sampler.next(logits);
+        if(thinking && (token==248044 || token==248046)){token=closeToken;forcedClose=true;}
+        if(token==closeToken)thinking=false;
         if (token == 248044 || token == 248046) {
             break;
         }
@@ -336,6 +374,7 @@ inline nm::J generate(const std::filesystem::path &modelPath,
     auto seconds = [](auto duration) { return std::chrono::duration<double>(duration).count(); };
     nm::J result = {
         {"complete", true},
+        {"thinking_forced_closed", forcedClose},
         {"tokens", tokens},
         {"prompt_tokens", prompt.size()},
         {"restored_prefix_tokens", loadedPrefixTokens},

@@ -55,9 +55,9 @@ struct ChatUsage {
 
 // generate owns the backend-specific session and calls emit once per sampled token.
 template<class Generate>
-bool streamReply(httplib::DataSink& sink, const std::string& requestId, const std::string& alias,
+bool streamTextReply(httplib::DataSink& sink, const std::string& requestId, const std::string& alias,
                  bool thinking, const Json& tools, size_t maxTokens,
-                 const std::vector<std::string>& vocab, Generate generate) {
+                 Generate generate) {
     auto chunk = [&](Json delta, Json reason = nullptr) -> Json {
         return {{"id", requestId}, {"object", "chat.completion.chunk"}, {"model", alias},
                 {"choices", Json::array({{{"index", 0}, {"delta", delta}, {"finish_reason", reason}}})}};
@@ -69,7 +69,7 @@ bool streamReply(httplib::DataSink& sink, const std::string& requestId, const st
     try {
         send(chunk({{"role", "assistant"}}));
         ChatStream parser(requestId, thinking, tools, [&](Json delta) { send(chunk(std::move(delta))); });
-        auto usage = generate([&](uint32_t token) { parser.feed(vocab.at(token)); });
+        auto usage = generate([&](const std::string& text) { parser.feed(text); });
         parser.feed("", true);
         auto reason = parser.hasCalls() ? "tool_calls" : usage.completion == maxTokens ? "length" : "stop";
         auto finished = chunk(Json::object(), reason);
@@ -86,4 +86,13 @@ bool streamReply(httplib::DataSink& sink, const std::string& requestId, const st
         return false;
     }
 }
+template<class Generate>
+bool streamReply(httplib::DataSink& sink, const std::string& requestId, const std::string& alias,
+                 bool thinking, const Json& tools, size_t maxTokens,
+                 const std::vector<std::string>& vocab, Generate generate) {
+    return streamTextReply(sink, requestId, alias, thinking, tools, maxTokens, [&](auto emit) {
+        return generate([&](uint32_t token) { emit(vocab.at(token)); });
+    });
+}
+
 }

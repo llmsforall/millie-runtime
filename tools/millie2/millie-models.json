@@ -227,6 +227,35 @@
       "supports_reasoning_summaries": false,
       "support_verbosity": false,
       "experimental_supported_tools": []
+    },
+    {
+      "slug": "millie-2-flash-preview",
+      "display_name": "Millie 2 Flash Preview",
+      "description": "On-device inference with the trained lookahead router and persistent Q8 KV caching.",
+      "input_modalities": [
+        "text"
+      ],
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "context_window": 1048576,
+      "max_context_window": 1048576,
+      "supported_reasoning_levels": [],
+      "default_reasoning_level": null,
+      "shell_type": "shell_command",
+      "visibility": "hide",
+      "supported_in_api": true,
+      "priority": 0,
+      "base_instructions": "",
+      "model_messages": {
+        "instructions_template": null,
+        "instructions_variables": null
+      },
+      "supports_parallel_tool_calls": false,
+      "supports_reasoning_summaries": false,
+      "support_verbosity": false,
+      "experimental_supported_tools": []
     }
   ],
   "downloads": {

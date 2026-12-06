@@ -1,0 +1,92 @@
+#pragma once
+#include "../ChatHTTP.hpp"
+
+namespace millie2::flash {
+inline const std::string alias="millie-2-flash-preview";
+// The reference chat encoder uses json.dumps with its default separators.
+inline std::string schemaText(const Json &value) {
+    if(!value.is_structured())return value.dump();
+    const bool object=value.is_object();
+    std::string result=object?"{":"[";
+    for(auto it=value.begin();it!=value.end();++it){
+        if(it!=value.begin())result+=", ";
+        if(object)result+=Json(it.key()).dump()+": ";
+        result+=schemaText(it.value());
+    }
+    return result+(object?"}":"]");
+}
+inline Json chatRequest(const Json &body) {
+    if(!body.is_object() || !body.value("stream",false))throw std::invalid_argument("Millie chat requires stream=true");
+    if(body.contains("model") && body.at("model")!=alias)throw std::invalid_argument("Unknown model");
+    Json schemas=Json::array();
+    const auto tools=body.value("tools",Json::array());
+    if(!tools.is_array())throw std::invalid_argument("Expected tool definitions");
+    for(const auto &tool:tools){
+        if(tool.at("type")!="function" || !tool.at("function").at("name").is_string())
+            throw std::invalid_argument("Expected a function definition");
+        schemas.push_back(schemaText(tool));
+    }
+    const auto &messages=body.at("messages");
+    if(!messages.is_array() || messages.empty())throw std::invalid_argument("Expected chat messages");
+    Json turns=Json::array();
+    std::string system;
+    bool sawSystem=false;
+    for(const auto &message:messages){
+        const auto role=message.at("role").get<std::string>();
+        const auto value=message.value("content",Json(nullptr));
+        std::string content;
+        if(value.is_string())content=value.get<std::string>();
+        else if(value.is_array()){
+            for(const auto &part:value){
+                if(part.value("type","")!="text")throw std::invalid_argument("Expected text input");
+                content+=part.at("text").get<std::string>();
+            }
+        }else if(!value.is_null())throw std::invalid_argument("Expected message content");
+        if((role=="system" || role=="developer") && turns.empty() && !sawSystem){system=content;sawSystem=true;}
+        else if(role=="user" || role=="system" || role=="developer" || role=="tool" || role=="assistant"){
+            Json turn={{"role",role=="developer"?"system":role},{"text",content}};
+            if(role=="assistant"){
+                Json calls=Json::array();
+                for(const auto &call:message.value("tool_calls",Json::array())){
+                    const auto &fn=call.at("function");
+                    auto args=fn.at("arguments");
+                    if(args.is_string())args=Json::parse(args.get<std::string>());
+                    if(!args.is_object())throw std::invalid_argument("Expected function arguments");
+                    std::string markup="<function="+fn.at("name").get<std::string>()+">\n";
+                    for(auto it=args.begin();it!=args.end();++it){
+                        markup+="<parameter="+it.key()+">\n"+(it->is_string()?it->get<std::string>():schemaText(*it))+"\n</parameter>\n";
+                    }
+                    calls.push_back(markup+"</function>\n");
+                }
+                turn["callBodies"]=calls;
+                turn["reasoning"]=message.value("reasoning_content",std::string());
+            }
+            turns.push_back(std::move(turn));
+        }
+        else throw std::invalid_argument("Unsupported role or misplaced system message");
+    }
+    if(turns.empty())throw std::invalid_argument("Expected a user message");
+    const auto budget=body.value("max_tokens",Json(256u));
+    if(!budget.is_number_unsigned() || budget.get<uint64_t>()<1 || budget.get<uint64_t>()>1048576)throw std::invalid_argument("max_tokens must be in 1..1048576");
+    const int max=budget.get<int>();
+    const auto extra=body.value("vllm_xargs",Json::object());
+    const auto limit=body.value("thinking_budget",extra.value("thinking_budget",Json(0)));
+    if(!limit.is_number_integer() || limit<0 || limit>1048576)
+        throw std::invalid_argument("thinking_budget must be in 0..1048576");
+    const int thinkingBudget=limit.get<int>();
+    auto effort=body.value("reasoning_effort",std::string("low"));
+    if(effort!="low" && effort!="high" && effort!="xhigh" && effort!="off")
+        throw std::invalid_argument("reasoning_effort must be off, low, high or xhigh");
+    if(thinkingBudget>0 && effort=="off")
+        throw std::invalid_argument("Positive thinking_budget requires reasoning effort low, high or xhigh");
+    Json request={{"promptTemplate",{{"systemPrompt",system},{"thinkingBudgetTokens",thinkingBudget},{"reasoningEffort",thinkingBudget?effort:"off"}}},
+                  {"messages",std::move(turns)},{"toolSchemas",std::move(schemas)},{"cacheTurn",true},{"streamThinking",true},
+                  {"max_tokens",max},{"conversationId",body.value("conversation_id",std::string("default"))}};
+    if(body.contains("seed")){
+        const auto &seed=body.at("seed");
+        if(!seed.is_number_unsigned() || seed.get<uint64_t>()>UINT32_MAX)throw std::invalid_argument("Invalid sampler seed");
+        request["seed"]=seed;
+    }
+    return request;
+}
+}

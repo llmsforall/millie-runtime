@@ -1,0 +1,703 @@
+#import "Session.h"
+#import <TargetConditionals.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <sys/clonefile.h>
+#include "Model.hpp"
+#include "ggml-cpu.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#include <map>
+#include <memory>
+#include <optional>
+#include <vector>
+
+extern "C" void millie_flash_release_banks();
+extern "C" void millie_flash_finish_request();
+extern "C" void millie_flash_close_weight_sources();
+#if TARGET_OS_IOS
+extern "C" bool millie_flash_file_backed_bf16(const llama_model *);
+#endif
+extern "C" void millie_flash_reset_router();
+extern "C" void millie_flash_release_router_weights();
+extern "C" bool millie_flash_prefix_matches_length(const char *,size_t);
+extern "C" int millie_flash_open_prefix(llama_context *,const char *,const llama_token *,int);
+extern "C" bool millie_flash_save_prefix(llama_context *,const llama_token *,int);
+extern "C" void phone_history_reset();
+extern "C" void phone_verify_file_mode(int);
+extern "C" void phone_history_advance(llama_context *,int);
+extern "C" void phone_flash_prompt_seeds(uint8_t *);
+extern "C" void phone_begin_seeded_prompt(const llama_model *,const uint8_t *,size_t,bool);
+
+namespace {
+namespace fs = std::filesystem;
+using Tokens = std::vector<llama_token>;
+constexpr int limit = 1048576;
+std::atomic_bool modelInUse{false};
+
+std::string digest(const void *data,size_t bytes) {
+    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data,static_cast<CC_LONG>(bytes),hash);
+    char result[65];
+    for(size_t i=0;i<sizeof(hash);++i)snprintf(result+2*i,3,"%02x",hash[i]);
+    return result;
+}
+
+using TextTokens = NSCache<NSData *, NSData *>;
+
+void append(Tokens &tokens,const llama_vocab *vocab,NSString *text,bool special,TextTokens *cache=nil) {
+    NSData *data=[text dataUsingEncoding:NSUTF8StringEncoding];
+    if(!data.length)return;
+    if(data.length>INT32_MAX)throw std::runtime_error("Message is too large");
+    const size_t start=tokens.size(),available=limit-start;
+    if(!available)throw std::runtime_error("Flash chat exceeds its 1,048,576-token context");
+    // Key by exact UTF-8 bytes so edited and differently normalized text tokenize independently.
+    const bool cacheable=cache && !special && data.length>=128 && data.length<=16*1024*1024;
+    if(cacheable){
+        NSData *saved=[cache objectForKey:data];
+        if(saved){
+            const size_t count=saved.length/sizeof(llama_token);
+            if(count>available)throw std::runtime_error("Flash chat exceeds its 1,048,576-token context");
+            tokens.resize(start+count);
+            memcpy(tokens.data()+start,saved.bytes,saved.length);
+            return;
+        }
+    }
+    const int capacity=int(std::min<size_t>(data.length,available));
+    tokens.resize(start+capacity);
+    int count=llama_tokenize(vocab,(const char *)data.bytes,(int)data.length,tokens.data()+start,capacity,false,special);
+    if(count<0 && count!=INT32_MIN && size_t(-count)<=available){
+        const int required=-count;
+        tokens.resize(start+required);
+        count=llama_tokenize(vocab,(const char *)data.bytes,(int)data.length,tokens.data()+start,required,false,special);
+        if(count!=required)throw std::runtime_error("Could not tokenize Flash message");
+    }
+    if(count<=0)throw std::runtime_error("Flash chat exceeds its 1,048,576-token context");
+    tokens.resize(start+count);
+    if(cacheable){
+        NSData *saved=[NSData dataWithBytes:tokens.data()+start length:size_t(count)*sizeof(llama_token)];
+        [cache setObject:saved forKey:data cost:saved.length+data.length];
+    }
+}
+
+void appendMessage(Tokens &ids,const llama_vocab *vocab,NSDictionary *message,TextTokens *cache=nil) {
+    auto control=[&](NSString *s){append(ids,vocab,s,true);};
+    auto content=[&](NSString *s){append(ids,vocab,s,false,cache);};
+    NSString *role=message[@"role"], *text=message[@"text"] ?: @"";
+    if([role isEqual:@"assistant"]){
+        control(@"<|im_start|>assistant\n<think>");
+        content(message[@"reasoning"] ?: @"");
+        control(@"</think>");
+        content([text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
+        for(NSString *call in message[@"callBodies"]){
+            control(@"<tool_call>\n");content(call);control(@"</tool_call>");
+        }
+    }else if([role isEqual:@"tool"]){
+        control(@"<|im_start|>tool\n");content(text);control(@"\n");
+    }else if([role isEqual:@"system"]){
+        control(@"<|im_start|>system\n");content(text);
+    }else if([role isEqual:@"user"]){
+        control(@"<|im_start|>user\n");content(text);
+    }else throw std::runtime_error("Unsupported chat message role");
+    control(@"<|im_end|>\n");
+}
+
+Tokens format(const llama_vocab *vocab,NSDictionary *request,bool generate,bool systemOnly,size_t *turnEnd=nullptr,TextTokens *cache=nil) {
+    Tokens ids;
+    auto control=[&](NSString *s){append(ids,vocab,s,true);};
+    auto content=[&](NSString *s){append(ids,vocab,s,false,cache);};
+    control(@"<|im_start|>system\n");
+    const int thinkingBudget=[request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue];
+    NSString *effort=request[@"promptTemplate"][@"reasoningEffort"] ?: (thinkingBudget<=0 ? @"off" : thinkingBudget<=128 ? @"low" : thinkingBudget<=512 ? @"high" : @"xhigh");
+    content([NSString stringWithFormat:@"Reasoning effort is set to %@.",effort]);
+    if([request[@"toolSchemas"] count]){
+        control(@"\n\n");
+        control(@"# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for(NSString *schema in request[@"toolSchemas"]){content(schema);control(@"\n");}
+        control(@"</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+        control(@"<tool_call>\n");
+        content(@"<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
+        control(@"</tool_call>");
+    }
+    control(@"<|im_end|>\n");
+    NSString *base=request[@"promptTemplate"][@"systemPrompt"] ?: @"";
+    NSString *system=systemOnly?base:[base stringByAppendingString:request[@"promptTemplate"][@"personalization"] ?: @""];
+    if(system.length){
+        control(@"<|im_start|>system\n");
+        const size_t systemStart=ids.size();
+        content(system);
+        if(systemOnly){
+            Tokens extended(ids.begin(),ids.begin()+systemStart);
+            append(extended,vocab,[system stringByAppendingString:@"\n\n# User personalization\n"],false);
+            ids.resize(std::mismatch(ids.begin(),ids.end(),extended.begin(),extended.end()).first-ids.begin());
+            return ids;
+        }
+        control(@"<|im_end|>\n");
+    }
+    if(systemOnly)return ids;
+    for(NSDictionary *message in request[@"messages"])appendMessage(ids,vocab,message,cache);
+    if(turnEnd)*turnEnd=ids.size();
+    if(generate)control(thinkingBudget>0 ? @"<|im_start|>assistant\n<think>" : @"<|im_start|>assistant\n<think></think>");
+    return ids;
+}
+
+size_t match(const fs::path &dir,const Tokens &ids) {
+    std::ifstream file(dir/"tokens",std::ios::binary|std::ios::ate);
+    if(!file)return 0;
+    auto bytes=file.tellg();
+    if(bytes<=0 || size_t(bytes)%sizeof(llama_token) || size_t(bytes)>ids.size()*sizeof(llama_token))return 0;
+    auto count=size_t(bytes)/sizeof(llama_token);
+    if(!millie_flash_prefix_matches_length(dir.c_str(),count))return 0;
+    Tokens saved(count);
+    file.seekg(0);
+    if(!file.read((char *)saved.data(),bytes) || !std::equal(saved.begin(),saved.end(),ids.begin()))return 0;
+    return count;
+}
+
+struct InvalidSavedPrefix : std::runtime_error {using std::runtime_error::runtime_error;};
+
+struct WorkingDirectory {
+    fs::path path;
+    explicit WorkingDirectory(const fs::path &parent):path(parent/(std::string("work-")+NSUUID.UUID.UUIDString.UTF8String)){
+        fs::create_directory(path);
+    }
+    ~WorkingDirectory(){std::error_code ignored;fs::remove_all(path,ignored);}
+    void branch(const fs::path &source){
+        for(const auto &entry:fs::directory_iterator(source)){
+            if(!entry.is_regular_file() || clonefile(entry.path().c_str(),(path/entry.path().filename()).c_str(),0))
+                throw std::runtime_error("Could not clone the Flash prefix");
+        }
+    }
+    void writeTokens(const Tokens &tokens){
+        std::ofstream out(path/"tokens",std::ios::binary|std::ios::trunc);
+        out.write((const char *)tokens.data(),tokens.size()*sizeof(llama_token));out.close();
+        if(!out)throw std::runtime_error("Could not write Flash prefix tokens");
+    }
+    void publish(const fs::path &destination,const Tokens &tokens){
+        writeTokens(tokens);
+        if(fs::exists(destination)){
+            if(renameatx_np(AT_FDCWD,path.c_str(),AT_FDCWD,destination.c_str(),RENAME_SWAP))
+                throw std::runtime_error("Could not replace Flash prefix");
+        }else fs::rename(path,destination);
+    }
+};
+
+// Only one Flash model can be active. Restore the model profile when this
+// request finishes so a later short conversation can use its extra I/O slots.
+struct LongContextProfile {
+    std::map<std::string,std::optional<std::string>> previous;
+    explicit LongContextProfile(bool active){
+        if(!active)return;
+        const char *eligible=getenv("PHONE_FLASH_RESIDENTS") ?: "64";
+        const char *slots=getenv("PHONE_PHYSICAL_SLOTS");
+        // Drop extra prefetch slots for streaming, preserving a smaller phone's
+        // existing memory budget when its logical resident set is larger.
+        const std::string capacity=slots && atoi(slots)>0 && atoi(slots)<atoi(eligible)?slots:eligible;
+        for(const auto &[key,value]:std::initializer_list<std::pair<const char *,const char *>>{
+                {"PHONE_PHYSICAL_SLOTS",capacity.c_str()},{"PHONE_INTERLEAVED_ARCHIVE_PREFILL","1"},{"PHONE_RBA_TILE_ADMIT","1"}}){
+            const char *old=getenv(key);
+            previous[key]=old?std::optional<std::string>(old):std::nullopt;
+            setenv(key,value,1);
+        }
+    }
+    ~LongContextProfile(){
+        for(const auto &[key,value]:previous){
+            if(value)setenv(key.c_str(),value->c_str(),1);
+            else unsetenv(key.c_str());
+        }
+    }
+};
+
+struct Sequence {
+    llama_context *ctx=nullptr;
+    llama_batch_ext *batch=nullptr;
+    bool complete=false;
+    ~Sequence(){
+        if(ctx)llama_synchronize(ctx);
+        if(complete)millie_flash_finish_request();else millie_flash_release_banks();
+        phone_history_reset();
+        if(batch)llama_batch_ext_free(batch);
+        if(ctx)llama_free(ctx);
+    }
+    void step(const llama_token *ids,int position,int count,bool logits){
+        llama_batch_ext_clear(batch);
+        for(int i=0;i<count;++i){
+            auto row=llama_batch_ext_add_token(batch,0,ids[i]);
+            int pos=position+i;
+            llama_batch_ext_set_pos(batch,row,&pos);
+            llama_batch_ext_set_output_logits(batch,row,logits && i+1==count);
+        }
+        if(llama_process(ctx,LLAMA_PROCESS_TYPE_DECODE,batch))throw std::runtime_error("Flash inference failed");
+        phone_history_advance(ctx,position+count);
+    }
+};
+}
+
+@implementation MillieFlashSession {
+    TextTokens *_textTokens;
+    llama_model *_model;
+    fs::path _cache;
+    fs::path _pendingChat;
+    std::unique_ptr<WorkingDirectory> _pendingPrefix;
+    std::unique_ptr<WorkingDirectory> _completedTurn;
+    fs::path _completedChat;
+    std::unique_ptr<WorkingDirectory> _previousTurn;
+    fs::path _previousChat;
+    bool _bf16Prefill;
+    bool _compactExpertBanks;
+    int _liveBatchLimit;
+    int _prefillThreads;
+    NSString *_hyperconnectionPrecision;
+    int _cacheLock;
+    BOOL _ownsModel;
+    std::map<std::string,std::optional<std::string>> _environment;
+    std::atomic_bool _cancelled;
+}
+- (instancetype)initWithPath:(NSString *)path profile:(NSURL *)profile cache:(NSURL *)cache {
+    return [self initWithPath:path profile:profile cache:cache hyperconnectionPrecision:nil];
+}
+- (instancetype)initWithPath:(NSString *)path profile:(NSURL *)profile cache:(NSURL *)cache hyperconnectionPrecision:(NSString *)precision {
+    if(!(self=[super init]))return nil;
+    _cacheLock=-1;
+    if(modelInUse.exchange(true))throw std::runtime_error("A Flash model is already active");
+    _ownsModel=YES;
+    _textTokens=[NSCache new];
+    _textTokens.totalCostLimit=20*1024*1024;
+    _textTokens.countLimit=256;
+    NSData *data=profile?[NSData dataWithContentsOfURL:profile]:nil;
+    NSDictionary *settings=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
+    if(!settings)throw std::runtime_error("Missing Flash Metal profile");
+    NSMutableDictionary *env=[settings mutableCopy];
+    env[@"PHONE_FLASH_ROUTER"]=[[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"flash-router.bin"];
+    if(precision){
+        if(![precision isEqualToString:@"bf16"] && ![precision isEqualToString:@"q8"])
+            throw std::invalid_argument("Flash hyperconnection precision must be q8 or bf16");
+        env[@"PHONE_FLASH_HC"]=precision;
+    }
+    _hyperconnectionPrecision=[env[@"PHONE_FLASH_HC"] copy] ?: @"source";
+    _bf16Prefill=[_hyperconnectionPrecision isEqualToString:@"bf16"];
+    _liveBatchLimit=1024;
+    _prefillThreads=4;
+#if TARGET_OS_IOS
+    if(profile.isFileURL){
+        env[@"PHONE_METAL_RESOURCE_DIR"]=profile.URLByDeletingLastPathComponent.path;
+    }
+    const uint64_t ram = NSProcessInfo.processInfo.physicalMemory;
+    if (_bf16Prefill && ram >= 9000000000ULL) {
+        env[@"PHONE_RETAIN_WEIGHTS"]=@"1";
+        env[@"PHONE_BF16_HC_PROJECT"]=@"1";
+        env[@"PHONE_SHORT_PREFILL_EXPERTS"]=@"1";
+        _prefillThreads=std::min<NSUInteger>(6, NSProcessInfo.processInfo.activeProcessorCount);
+    }
+    if (ram < 9000000000ULL) {
+        NSString *residents = ram < 7000000000ULL ? @"24" : @"48";
+        [env removeObjectForKey:@"PHONE_RESIDENT64"];
+        env[@"PHONE_FLASH_RESIDENTS"] = residents;
+        env[@"PHONE_PHYSICAL_SLOTS"] = residents;
+        if (ram < 7000000000ULL) {
+            env[@"PHONE_BIAS"]=@"1.5";
+            env[@"PHONE_FLASH_ONE_EXEMPT"]=@"1";
+            [env removeObjectForKey:@"PHONE_NO_EXCEPTION"];
+            _liveBatchLimit=384;
+            _compactExpertBanks=_bf16Prefill;
+            if (_compactExpertBanks) {
+                // Only the selected first-layer weights need physical slots.
+                [env removeObjectForKey:@"PHONE_DIRECT_FIRST"];
+                env[@"PHONE_FIRST_BANK"]=@"24";
+                env[@"PHONE_PHYSICAL_SLOTS"]=@"18";
+                env[@"PHONE_FLASH_READ_RANK"]=@"8";
+                [env removeObjectForKey:@"PHONE_BUFFERED_IO"];
+            }
+        }
+    }
+#endif
+    if(_bf16Prefill){
+        env[@"PHONE_PREFILL_READ"]=@"4";
+        env[@"PHONE_PREFILL_REUSE_BANKS"]=@"1";
+        if (!_compactExpertBanks) env[@"PHONE_PREFILL_REFRESH_BANKS"]=@"1";
+        env[@"PHONE_PREFILL_READ_AHEAD"]=@"1";
+        env[@"PHONE_WIDE_BF16_ROUTER"]=@"1";
+        env[@"PHONE_WIDE_SIMD_FORECAST"]=@"1";
+        env[@"PHONE_WIDE_VISIBLE_QSA"]=@"1";
+        env[@"PHONE_WIDE_FP32_INPUT"]=@"1";
+        env[@"PHONE_BF16_HC_MIX"]=@"1";
+        env[@"PHONE_OVERLAP_SEED"]=@"1";
+        env[@"PHONE_TRIM_PROMPT"]=@"1";
+        env[@"PHONE_CACHE_SHORT_ARCHIVE"]=@"1";
+        env[@"PHONE_HISTORY_Q8_PREFIX"]=@"1";
+        env[@"PHONE_HISTORY_SELECTED_LIMIT"]=@"2048";
+    }
+    for(NSString *key in env){
+        const char *name=key.UTF8String,*old=getenv(name);
+        _environment[name]=old?std::optional<std::string>(old):std::nullopt;
+        setenv(name,[env[key] UTF8String],1);
+    }
+    fs::path first(path.fileSystemRepresentation);
+    _cache=cache.fileSystemRepresentation;
+    if(env[@"PHONE_FLASH_ONE_EXEMPT"])_cache/="bias1.5-one-exempt";
+    if(_bf16Prefill)_cache/="bf16-wide-v1";
+    if(env[@"PHONE_VISIBLE_QSA"])_cache/="qsa-mask-v2";
+    if (NSString *residents = env[@"PHONE_FLASH_RESIDENTS"])
+        _cache /= std::string("resident") + residents.UTF8String;
+    fs::create_directories(_cache);
+    _cacheLock=open((_cache/"session.lock").c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+    if(_cacheLock<0 || flock(_cacheLock,LOCK_EX|LOCK_NB))
+        throw std::runtime_error("Flash cache is already in use or unavailable");
+    for(const auto &entry:fs::directory_iterator(_cache)){
+        auto name=entry.path().filename().string();
+        if(name.rfind("work-",0)==0 && entry.is_directory())fs::remove_all(entry.path());
+    }
+    [[NSURL fileURLWithFileSystemRepresentation:_cache.c_str() isDirectory:YES relativeToURL:nil] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    llama_backend_init();
+    auto params=llama_model_default_params();
+    const auto cpu=ggml_backend_cpu_buffer_type();
+    llama_model_tensor_buft_override overrides[]={
+        {".*_exps[.]weight",cpu},{"per_layer_token_embd[.]weight",cpu},
+        {"^(token_embd|blk[.][0-9]+[.]ffn_gate_inp)[.]weight$",cpu},{nullptr,nullptr}};
+    params.tensor_buft_overrides=overrides;
+    params.use_extra_bufts=false;params.n_gpu_layers=99;
+    params.load_mode=LLAMA_LOAD_MODE_MMAP;params.lazy_mode=LLAMA_LAZY_MODE_ON;
+    _model=millie2::flash::loadTarget(first,params);
+#if TARGET_OS_IOS
+    if (_compactExpertBanks && millie_flash_file_backed_bf16(_model)) {
+        setenv("PHONE_PHYSICAL_SLOTS","20",1);
+    }
+#endif
+    return self;
+}
+- (NSString *)hyperconnectionPrecision {return _hyperconnectionPrecision;}
+- (NSArray<NSNumber *> *)tokenize:(NSString *)text {
+    Tokens ids;append(ids,llama_model_get_vocab(_model),text,false);
+    NSMutableArray *result=[NSMutableArray arrayWithCapacity:ids.size()];
+    for(auto id:ids)[result addObject:@(id)];
+    return result;
+}
+- (NSUInteger)promptLength:(NSDictionary *)request {
+    return format(llama_model_get_vocab(_model),request,true,false,nullptr,_textTokens).size();
+}
+- (void)dealloc {
+    _pendingPrefix.reset();
+    if(_model)llama_model_free(_model);
+    if(_ownsModel){
+        millie_flash_release_router_weights();
+        millie_flash_close_weight_sources();
+    }
+    if(_cacheLock>=0)close(_cacheLock);
+    for(auto &[key,old]:_environment){
+        if(old)setenv(key.c_str(),old->c_str(),1);else unsetenv(key.c_str());
+    }
+    if(_ownsModel)modelInUse.store(false);
+}
+- (fs::path)chatPath:(NSString *)chat {
+    NSData *bytes=[chat dataUsingEncoding:NSUTF8StringEncoding];
+    if(!bytes.length)throw std::runtime_error("Missing conversation ID");
+    return _cache/("chat-"+digest(bytes.bytes,bytes.length));
+}
+- (BOOL)hasConversation:(NSString *)chat {
+    if(!chat.length)return NO;
+    auto path=[self chatPath:chat];
+    std::error_code error;
+    const auto bytes=fs::file_size(path/"tokens",error);
+    return !error && bytes && bytes%sizeof(llama_token)==0 &&
+        millie_flash_prefix_matches_length(path.c_str(),bytes/sizeof(llama_token));
+}
+- (void)discardConversation:(NSString *)chat {
+    if(!chat.length)return;
+    const auto path=[self chatPath:chat];
+    if(path==_pendingChat)_pendingPrefix.reset();
+    if(path==_completedChat)_completedTurn.reset();
+    if(path==_previousChat)_previousTurn.reset();
+    fs::remove_all(path);
+}
+- (void)discardSystemPrompt {
+    _pendingPrefix.reset();
+    _completedTurn.reset();
+    _previousTurn.reset();
+    fs::remove_all(_cache/"system");
+}
+- (void)cancel {_cancelled.store(true);}
+- (NSDictionary *)prepareSystemPrompt:(NSDictionary *)request {
+    return [self process:request saveSystem:YES generate:NO delta:nil];
+}
+- (NSDictionary *)prepareConversation:(NSDictionary *)request {
+    if(![request[@"messages"] count])return [self prepareSystemPrompt:request];
+    return [self process:request saveSystem:NO generate:NO delta:nil];
+}
+- (NSDictionary *)reply:(NSDictionary *)request delta:(void (^)(NSString *))emit {
+    return [self process:request saveSystem:NO generate:YES delta:emit];
+}
+- (NSDictionary *)process:(NSDictionary *)request saveSystem:(BOOL)system generate:(BOOL)generate delta:(void (^)(NSString *))emit {
+    _cancelled=false;
+    try {
+        return [self run:request saveSystem:system generate:generate delta:emit cold:NO];
+    } catch(const InvalidSavedPrefix &) {
+        return [self run:request saveSystem:system generate:generate delta:emit cold:YES];
+    }
+}
+- (NSDictionary *)run:(NSDictionary *)request saveSystem:(BOOL)system generate:(BOOL)generate delta:(void (^)(NSString *))emit cold:(BOOL)cold {
+    const auto *vocab=llama_model_get_vocab(_model);
+    size_t turnEnd=0;
+    Tokens ids=format(vocab,request,generate,system,&turnEnd,_textTokens);
+    if(ids.empty() || (generate && ids.size()>=limit))throw std::runtime_error("Flash context is full");
+    NSNumber *requested=request[@"max_tokens"];
+    if(generate && requested && (![requested isKindOfClass:NSNumber.class] ||
+       [requested doubleValue]!=[requested longLongValue] || [requested longLongValue]<1 ||
+       [requested longLongValue]>limit-int(ids.size())))
+        throw std::runtime_error("Requested output exceeds the available Flash context or is invalid");
+    const int budget=generate?(requested?requested.intValue:4096):0;
+    const auto start=std::chrono::steady_clock::now();
+    NSString *chat=request[@"conversationId"];
+    fs::path systemPath=_cache/"system",source=systemPath,dest=system || !chat.length?systemPath:[self chatPath:chat];
+    const size_t systemMatch=cold?0:match(systemPath,ids);
+    const size_t chatMatch=!cold && !system && chat.length?match(dest,ids):0;
+    size_t reused=std::max(systemMatch,chatMatch);
+    if(chatMatch>systemMatch)source=dest;
+    if (_previousTurn && !cold && !system && dest==_previousChat) {
+        const size_t previous=match(_previousTurn->path,ids);
+        if(previous>reused && (!generate || previous<ids.size())){
+            reused=previous;
+            source=_previousTurn->path;
+        }
+    }
+    if(_pendingPrefix && !cold && !system && dest==_pendingChat){
+        const size_t pending=match(_pendingPrefix->path,ids);
+        if(pending>reused && (!generate || pending<ids.size())){
+            reused=pending;
+            source=_pendingPrefix->path;
+        }
+    }
+    if (_completedTurn && !cold && !system && dest==_completedChat) {
+        const size_t completed=match(_completedTurn->path,ids);
+        if (completed==ids.size() && !generate) {
+            // Swapping puts the preceding committed turn into the working directory.
+            // Keep a single earlier turn during this session for edits and retries.
+            _completedTurn->publish(dest,ids);
+            std::error_code spaceError;
+            const auto available=fs::space(_cache,spaceError).available;
+            const bool room=!spaceError && available>(512ULL<<20);
+            if(!room || dest!=_previousChat)_previousTurn.reset();
+            const size_t prior=room && !cold ? match(_completedTurn->path,ids) : 0;
+            if(prior && prior<ids.size()){
+                _previousChat=dest;
+                _previousTurn=std::move(_completedTurn);
+            } else _completedTurn.reset();
+            if (dest==_pendingChat) _pendingPrefix.reset();
+            return @{@"status":@"saved",@"promptTokens":@(completed),@"promptTokensDecoded":@0,
+                     @"promptTokensReused":@(completed),@"promptEvalMillis":@0};
+        }
+        if (completed>reused && completed<ids.size()) {
+            source=_completedTurn->path;
+            reused=completed;
+        }
+    }
+    if(!generate && reused==ids.size() && source==dest)
+        return @{@"status":@"loaded",@"promptTokens":@(reused),@"promptTokensDecoded":@0,@"promptTokensReused":@(reused),@"promptEvalMillis":@0};
+    auto workingCopy=std::make_unique<WorkingDirectory>(_cache);
+    WorkingDirectory &work=*workingCopy;
+    if(generate && reused==ids.size())reused=0;
+    if(reused)work.branch(source);
+    LongContextProfile profile(_bf16Prefill && ids.size()>=65536);
+    Sequence sequence;
+    millie_flash_reset_router();
+    auto cp=llama_context_default_params();
+    // Size the graph for the largest batch this suffix can actually submit.
+    const size_t liveRows=reused<8192?std::min<size_t>(8192-reused,_liveBatchLimit):0;
+    const size_t archiveRows=ids.size()>65536?32:4;
+    const auto prefillWidth=uint32_t(std::clamp<size_t>(ids.size()-reused,5,std::max({size_t(5),liveRows,archiveRows})));
+    cp.n_ctx=8256;cp.n_batch=_bf16Prefill?prefillWidth:64;cp.n_ubatch=_bf16Prefill?prefillWidth:5;cp.n_threads=4;cp.n_threads_batch=_prefillThreads;
+    if(_compactExpertBanks){
+        // The archive takes over at 8192. A shorter bounded request needs only
+        // its live tokens and one batch of padding in the KV allocation.
+        const size_t liveTokens=ids.size()+size_t(budget)+cp.n_ubatch;
+        if(liveTokens<8192)cp.n_ctx=uint32_t((liveTokens+255)/256*256);
+    }
+    cp.n_rs_seq=0;cp.n_outputs_max=1;cp.n_outputs_max_per_seq=1;
+    cp.type_k=cp.type_v=GGML_TYPE_Q8_0;cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    sequence.ctx=llama_init_from_model(_model,cp);
+    if(!sequence.ctx)throw std::runtime_error("Could not open Flash sequence");
+    sequence.batch=llama_batch_ext_init(sequence.ctx);
+    if(!sequence.batch)throw std::runtime_error("Could not allocate Flash input batch");
+    int pos=0;
+    try {
+        pos=millie_flash_open_prefix(sequence.ctx,work.path.c_str(),ids.data(),(int)ids.size());
+    } catch(const std::runtime_error &error){
+        if(reused)throw InvalidSavedPrefix(error.what());
+        throw;
+    }
+    if(size_t(pos)!=reused)throw InvalidSavedPrefix("Inconsistent Flash prefix");
+    uint8_t seeds[39*64];
+    // A restored prefix supplies expert IDs. The new sequence still needs their weights.
+    phone_flash_prompt_seeds(seeds);
+    phone_begin_seeded_prompt(_model,seeds,sizeof(seeds),true);
+    // Save stable boundaries during this forward pass. Cloned snapshots keep
+    // their own archive extents when a later turn advances the working copy.
+    std::map<int,std::vector<fs::path>> captures;
+    auto capture=[&](size_t length,const fs::path &path,size_t saved){
+        if(length>size_t(pos) && length<ids.size() && length!=saved)
+            captures[int(length)].push_back(path);
+    };
+    if(generate){
+        const Tokens prefix=format(vocab,request,false,true,nullptr,_textTokens);
+        if(prefix.size()<=ids.size() && std::equal(prefix.begin(),prefix.end(),ids.begin()))
+            capture(prefix.size(),systemPath,systemMatch);
+        if([request[@"cacheTurn"] boolValue] && chat.length)capture(turnEnd,dest,chatMatch);
+    }
+    const bool retainInputBlock=generate && chat.length && ![request[@"cacheTurn"] boolValue];
+    std::unique_ptr<WorkingDirectory> inputBlock;
+    while(pos<int(ids.size()) && !_cancelled){
+        // Bound the archived query union and leave room for the four live tail rows.
+        const int archiveWidth=_bf16Prefill?(pos<65536?4:32):4;
+        const int count=_bf16Prefill && pos<8192?std::min(_liveBatchLimit,8192-pos):archiveWidth-pos%archiveWidth;
+        int end=std::min(pos+count,int(ids.size()));
+        auto next=captures.upper_bound(pos);
+        if(next!=captures.end())end=std::min(end,next->first);
+        if(end-pos>4 && end-pos<=8)end=pos+4;
+        // A short suffix can otherwise need four rows of winners in the smaller bank.
+        if (_compactExpertBanks && end-pos<=8) end=pos+1;
+        sequence.step(ids.data()+pos,pos,end-pos,generate && end==int(ids.size()));
+        const bool archivedBoundary=end>=8192 && end%archiveWidth==0;
+        const bool completeBlock=turnEnd>=8192 ? archivedBoundary : (end-pos==count && count>8);
+        pos=end;
+        // Cache the last complete input batch. The next turn can resume at the
+        // same batch boundary, including when its assistant text was edited.
+        if(retainInputBlock && !inputBlock && completeBlock && size_t(pos)>systemMatch &&
+           size_t(pos)<=turnEnd && size_t(pos)<ids.size() && turnEnd-size_t(pos)<size_t(archivedBoundary?archiveWidth:count) &&
+           (next==captures.end() || pos!=next->first)){
+            try{
+                if(millie_flash_save_prefix(sequence.ctx,ids.data(),pos)){
+                    auto snapshot=std::make_unique<WorkingDirectory>(_cache);
+                    snapshot->branch(work.path);
+                    snapshot->writeTokens(Tokens(ids.begin(),ids.begin()+pos));
+                    inputBlock=std::move(snapshot);
+                }
+            }catch(const std::exception &error){
+                NSLog(@"Could not retain Flash prompt batch: %s",error.what());
+            }
+        }
+        if(next!=captures.end() && pos==next->first){
+            if(!millie_flash_save_prefix(sequence.ctx,ids.data(),pos))
+                throw std::runtime_error("Could not checkpoint Flash prompt");
+            Tokens prefix(ids.begin(),ids.begin()+pos);
+            for(const auto &path:next->second){
+                WorkingDirectory snapshot(_cache);
+                snapshot.branch(work.path);
+                snapshot.publish(path,prefix);
+            }
+        }
+    }
+    llama_synchronize(sequence.ctx);
+    if(_cancelled)return @{@"completed":@NO,@"estimatedTokens":@0};
+    auto millis=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    if(!generate){
+        if(pos!=int(reused) && !millie_flash_save_prefix(sequence.ctx,ids.data(),pos))throw std::runtime_error("Could not save Flash prefix");
+        work.publish(dest,ids);
+        sequence.complete=true;
+        if(dest==_pendingChat)_pendingPrefix.reset();
+        if(dest==_completedChat)_completedTurn.reset();
+        return @{@"status":@"saved",@"promptTokens":@(pos),@"promptTokensDecoded":@(pos-reused),@"promptTokensReused":@(reused),@"promptEvalMillis":@(millis)};
+    }
+    std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> sampler(llama_sampler_chain_init(llama_sampler_chain_default_params()),llama_sampler_free);
+    llama_sampler_chain_add(sampler.get(),llama_sampler_init_top_k(20));
+    llama_sampler_chain_add(sampler.get(),llama_sampler_init_top_p(0.95f,1));
+    llama_sampler_chain_add(sampler.get(),llama_sampler_init_dist(request[@"seed"]?[request[@"seed"] unsignedIntValue]:LLAMA_DEFAULT_SEED));
+    struct DecodePhase {
+        std::optional<std::string> previousRank;
+        DecodePhase(){
+            if (const char *rank=getenv("PHONE_FLASH_ACTIVE_RANK")) previousRank=rank;
+            setenv("PHONE_GENERATING_RBA","1",1);
+            phone_verify_file_mode(3);
+        }
+        ~DecodePhase(){
+            unsetenv("PHONE_GENERATING_RBA");
+            if (previousRank) setenv("PHONE_FLASH_ACTIVE_RANK",previousRank->c_str(),1);
+            else unsetenv("PHONE_FLASH_ACTIVE_RANK");
+        }
+    } decodePhase;
+    int count=0,thinkingTokens=0,visibleTokens=0;
+    const int thinkingBudget=[request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue];
+    bool thinking=thinkingBudget>0,forcedClose=false;
+    Tokens close;
+    if(thinking){
+        append(close,vocab,@"</think>",true);
+        if(close.size()!=1)throw std::runtime_error("Invalid thinking delimiter");
+    }
+    void (^progress)(int,int,BOOL)=request[@"reasoningProgress"];
+    // The server keeps its input checkpoint for retries. A follow-up can also
+    // resume the completed assistant turn held by this session.
+    const bool retainReply=_bf16Prefill && chat.length && thinkingBudget<=0;
+    NSMutableString *replyText=retainReply ? [NSMutableString string] : nil;
+    Tokens evaluatedReply;
+    std::string pending;
+    while(!_cancelled && pos<limit && count<budget){
+        forcedClose |= thinking && thinkingTokens>=thinkingBudget;
+        auto id=thinking && forcedClose ? close[0] : llama_sampler_sample(sampler.get(),sequence.ctx,-1);
+        if(llama_vocab_is_eog(vocab,id)){
+            if(!thinking)break;
+            id=close[0];forcedClose=true;
+        }
+        const bool wasThinking=thinking;
+        if(thinking){
+            if(id==close[0])thinking=false;
+            else ++thinkingTokens;
+            if(progress)progress(count+1,thinkingTokens,!thinking);
+        }
+        if(!wasThinking || [request[@"streamThinking"] boolValue]){
+            if(!wasThinking)++visibleTokens;
+            char small[512];int n=llama_token_to_piece(vocab,id,small,sizeof(small),0,true);
+            if(n<0){
+                std::vector<char> piece(-n);
+                n=llama_token_to_piece(vocab,id,piece.data(),piece.size(),0,true);
+                if(n<0)throw std::runtime_error("Could not decode Flash output");
+                pending.append(piece.data(),n);
+            }else pending.append(small,n);
+            NSString *text=[[NSString alloc] initWithBytes:pending.data() length:pending.size() encoding:NSUTF8StringEncoding];
+            if(text){if(emit)emit(text);[replyText appendString:text];pending.clear();}
+        }
+        ++count;
+        if(pos+1>=limit || count==budget)break;
+        sequence.step(&id,pos++,1,true);
+        if (retainReply) evaluatedReply.push_back(id);
+    }
+    bool cleanSequence=true;
+    if (replyText && count>0 && pending.empty() && !_cancelled) {
+        // The UI serializes the assistant message again before saving. Use the
+        // live sequence only when those tokens agree with what it evaluated.
+        try {
+            Tokens canonical(ids.begin(),ids.begin()+turnEnd);
+            appendMessage(canonical,vocab,@{@"role":@"assistant",@"text":replyText});
+            const size_t evaluated=ids.size()+evaluatedReply.size();
+            if (evaluated==size_t(pos) && canonical.size()>=evaluated && canonical.size()-evaluated<=5 &&
+                canonical.size()<=size_t(limit) && std::equal(ids.begin()+turnEnd,ids.end(),canonical.begin()+turnEnd) &&
+                std::equal(evaluatedReply.begin(),evaluatedReply.end(),canonical.begin()+ids.size())) {
+                // Finish the last sampled token and the chat-template delimiter.
+                while (size_t(pos)<canonical.size() && !_cancelled) {
+                    sequence.step(&canonical[pos],pos,1,false);
+                    ++pos;
+                }
+                if (!_cancelled && millie_flash_save_prefix(sequence.ctx,canonical.data(),pos)) {
+                    work.writeTokens(canonical);
+                    _completedChat=dest;
+                    _completedTurn=std::move(workingCopy);
+                }
+            }
+        } catch(const std::exception &error) {
+            cleanSequence=false;
+            NSLog(@"Could not retain the completed Flash turn: %s",error.what());
+        }
+    }
+    // Stop returns the user's input to the composer. A matching retry can
+    // reuse this completed prompt batch even when the reply was interrupted.
+    if(inputBlock){
+        _pendingPrefix=std::move(inputBlock);
+        _pendingChat=dest;
+    }
+    sequence.complete=cleanSequence && !_cancelled;
+    return @{@"completed":@(!_cancelled),@"estimatedTokens":@(count),@"visibleTokens":@(visibleTokens), @"thinkingTokens":@(thinkingTokens), @"thinkingStarted":@(thinkingBudget>0),
+             @"thinkingForcedClosed":@(forcedClose), @"thinkingClosedNaturally":@(thinkingBudget>0 && !thinking && !forcedClose),
+             @"modelLoadMillis":@0,@"promptEvalMillis":@(millis),@"promptTokens":@(ids.size()),
+             @"promptTokensDecoded":@(ids.size()-reused),@"promptTokensReused":@(reused)};
+}
+@end

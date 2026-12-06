@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Millie2Runner VERSION 0.2.0 LANGUAGES CXX)
+project(Millie2Runner VERSION 0.3.0 LANGUAGES CXX)
 
 function(install_chat_assets)
     if(WIN32)
@@ -16,6 +16,7 @@ endfunction()
 
 if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_subdirectory(vulkan)
+    add_subdirectory(flash)
     if(TARGET millie-serve)
         install_chat_assets()
     endif()
@@ -61,6 +62,7 @@ set(apple_streaming_engine
 
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     enable_language(OBJCXX)
+    add_subdirectory(apple/flash)
     set(MILLIE_IOS_MLX_INCLUDE "" CACHE PATH "MLX source root containing mlx/mlx.h")
     set(MILLIE_IOS_MLX_ARCHIVE "" CACHE FILEPATH "iPhoneOS MLX archive with mapped allocator")
     set(MILLIE_IOS_METALLIB "" CACHE FILEPATH "iPhoneOS MLX Metal shader library")
@@ -141,6 +143,7 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 enable_language(OBJCXX)
 
+add_subdirectory(apple/flash)
 set(MILLIE_MLX_ROOT "" CACHE PATH "Directory containing MLX include and lib directories")
 find_path(MILLIE_MLX_INCLUDE mlx/mlx.h PATHS "${MILLIE_MLX_ROOT}/include" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
 find_library(MILLIE_MLX_LIBRARY mlx PATHS "${MILLIE_MLX_ROOT}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)

@@ -12,18 +12,21 @@ import sys
 import tempfile
 
 
+def cache_root(system):
+    if system == "Windows":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home()/"AppData"/"Local")
+    elif system == "Darwin":
+        return Path.home()/"Library"/"Caches"
+    else:
+        return Path(os.environ.get("XDG_CACHE_HOME") or Path.home()/".cache")
+
+
 def tokenizer_tables(model_dir, assets, system):
     tokenizer = model_dir / "tokenizer.json"
     digest = hashlib.sha256(tokenizer.read_bytes()).hexdigest()
     if digest != "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3":
         raise ValueError("tokenizer.json differs from the Millie 2 release tokenizer.")
-    if system == "Windows":
-        cache_root = Path(os.environ.get("LOCALAPPDATA") or Path.home()/"AppData"/"Local")
-    elif system == "Darwin":
-        cache_root = Path.home()/"Library"/"Caches"
-    else:
-        cache_root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home()/".cache")
-    target = cache_root / "millie-runtime" / "tokenizers" / ("v1-" + digest)
+    target = cache_root(system) / "millie-runtime" / "tokenizers" / ("v1-" + digest)
     names = ("demo-tokenizer.json", "vocab-bytes.json")
     if all((target/name).is_file() for name in names):
         return target
@@ -57,17 +60,100 @@ def main():
         parser.add_argument("--resident-tokens", type=int, help="per-layer streamed KV capacity")
         parser.add_argument("--bias-std", type=float, help="residency bias in score standard deviations")
     if system == "Darwin":
-        parser.add_argument("--resident-experts", type=int, help="expert slots per layer (Q3 32, Ternary 48)")
-        parser.add_argument("--expert-bias", type=float, default=1.5, help="expert admission bias (default 1.5)")
+        parser.add_argument("--flash-hc", choices=("q8", "bf16"), help="Flash hyperconnection precision (default bf16)")
+        parser.add_argument("--resident-experts", type=int, help="resident experts per layer (Q3 32, Ternary 48, Flash 64)")
+        parser.add_argument("--expert-bias", type=float, default=None, help="expert admission bias (Q3 and Ternary 1.5, Flash 0.5)")
     if system in ("Linux", "Windows"):
+        parser.add_argument("--expert-cache-mib", type=int, help="GPU memory for caching host-backed Flash experts, in MiB")
+        parser.add_argument("--threads", type=int, help="Flash CPU compute threads (default up to 8)")
+        parser.add_argument("--n-cpu-moe", type=int, help="Flash layers whose routed expert weights stay on CPU (0..40)")
+        parser.add_argument("--gpu-layers", type=int, help="Flash layers to place on the GPU (0 for CPU, default automatic)")
         parser.add_argument("--device", type=int, default=0, help="Vulkan device index")
-        parser.add_argument("--context", type=int, default=32768, help="allocated context length (default 32768)")
-        parser.add_argument("--experts", choices=("disk", "ram"), default="disk", help="backing for streamed experts")
-        parser.add_argument("--kv", choices=("host", "gpu"), default="host", help="backing for target keys and values")
+        parser.add_argument("--context", type=int, help="context limit (Q3/Ternary default 32768, Flash default 1048576)")
+        parser.add_argument("--experts", choices=("disk", "ram"), help="backing for streamed experts")
+        parser.add_argument("--kv", choices=("host", "gpu"), help="backing for target keys and values")
         parser.add_argument("--gpu-budget-mib", type=int, help="Vulkan allocation budget in MiB")
     elif system != "Darwin":
         parser.error("The packaged chat server supports macOS, Linux and Windows.")
     args = parser.parse_args()
+    model_dir = args.model_dir.resolve()
+    first = model_dir / "Millie-2-Flash-preview-00001-of-00008.gguf"
+    if first.is_file() or (model_dir / "flash-router.bin").is_file() or any(model_dir.glob("Millie-2-Flash-preview-*-of-00008.gguf")):
+        if system == "Darwin":
+            if args.yarn_factor != 1 or args.attention != "streamed" or args.resident_tokens not in (None,65536) or args.bias_std not in (None,0.5) or args.resident_experts not in (None,64) or args.expert_bias not in (None,0.5):
+                parser.error("Flash uses streamed attention, 65536 resident KV positions, 64 experts and biases of 0.5 on Metal.")
+        else:
+            if args.yarn_factor != 1 or args.attention != "native" or any(value is not None for value in (args.resident_tokens,args.bias_std,args.kv,args.experts)):
+                parser.error("The desktop Flash backend uses native attention and automatic weight placement.")
+            if args.gpu_budget_mib is not None and (args.gpu_budget_mib < 1 or
+                    any(value is not None for value in (args.gpu_layers, args.n_cpu_moe, args.expert_cache_mib))):
+                parser.error("Use a positive --gpu-budget-mib for automatic placement, or specify the Flash placement directly.")
+            if args.expert_cache_mib is not None and (args.expert_cache_mib < 0 or args.expert_cache_mib and (not args.n_cpu_moe or args.gpu_layers == 0)):
+                parser.error("A positive Flash expert cache requires host-backed experts and GPU layers.")
+            if args.threads is not None and not 1 <= args.threads <= 1024:
+                parser.error("Flash CPU threads must be in 1..1024.")
+            if args.n_cpu_moe is not None and not 0 <= args.n_cpu_moe <= 40:
+                parser.error("Flash CPU expert layer count must be in 0..40.")
+            if args.gpu_layers is not None and not 0 <= args.gpu_layers <= 41:
+                parser.error("Flash GPU layer count must be in 0..41.")
+            if args.device < 0 or args.context is not None and not 1 <= args.context <= 1048576:
+                parser.error("Flash requires a nonnegative device index and context in 1..1048576.")
+        if not 1 <= args.port <= 65535:
+            parser.error("Port must be in 1..65535.")
+        parts = [model_dir / f"Millie-2-Flash-preview-{i:05d}-of-00008.gguf" for i in range(1,9)]
+        router = model_dir / "flash-router.bin"
+        identity = hashlib.sha256()
+        for part in [*parts, router]:
+            if not part.is_file():
+                parser.error(f"Missing {part.name}")
+            stat = part.stat()
+            identity.update(f"{part.name}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ino}\n".encode())
+        runtime = args.runtime_dir.resolve()
+        server = runtime / "bin" / ("millie-serve-flash.exe" if system == "Windows" else "millie-serve-flash")
+        settings = runtime / "share/millie2/flash/metal-profile.json"
+        if not server.is_file() or system == "Darwin" and not settings.is_file():
+            parser.error("Install the Flash-capable runtime for this platform.")
+        cache = cache_root(system) / "millie-runtime/flash/v1" / identity.hexdigest()
+        cache.mkdir(parents=True, exist_ok=True)
+        fingerprint = hashlib.sha256()
+        with first.open("rb") as shard:
+            for block in iter(lambda: shard.read(1024 * 1024), b""):
+                fingerprint.update(block)
+        digest = fingerprint.hexdigest()
+        if system == "Darwin":
+            command = list(map(str, [server, first, settings, cache, args.port, digest]))
+            if args.flash_hc is not None:
+                command.append(args.flash_hc)
+            os.execv(server, command)
+        env = os.environ.copy()
+        env["GGML_VK_VISIBLE_DEVICES"] = str(args.device)
+        manual = any(option is not None for option in (args.gpu_layers, args.n_cpu_moe, args.expert_cache_mib))
+        layers = args.gpu_layers
+        if layers is None:
+            layers = 41 if manual else -1
+        cache = cache / "native-q8-v2" / str(args.device)
+        command = list(map(str, [server, first, cache, args.port, digest, layers, args.context or 1048576,
+                                 args.n_cpu_moe or 0, args.threads or 0, args.expert_cache_mib or 0,
+                                 args.gpu_budget_mib or 0]))
+        if system == "Windows":
+            try:
+                return subprocess.call(command, env=env)
+            except KeyboardInterrupt:
+                return 130
+        os.execve(server, command, env)
+    if system in ("Linux","Windows"):
+        if any(option is not None for option in (args.n_cpu_moe, args.gpu_layers, args.threads, args.expert_cache_mib)):
+            parser.error("--n-cpu-moe, --gpu-layers and --threads require a Flash preview model.")
+        if args.context is None:
+            args.context = 32768
+        if args.experts is None:
+            args.experts = "disk"
+        if args.kv is None:
+            args.kv = "host"
+    if system == "Darwin" and args.flash_hc is not None:
+        parser.error("--flash-hc requires a Flash preview model.")
+    if system == "Darwin" and args.expert_bias is None:
+        args.expert_bias = 1.5
     profile = []
     if args.attention == "streamed":
         resident = args.resident_tokens if args.resident_tokens is not None else 4096

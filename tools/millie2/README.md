@@ -37,6 +37,64 @@ The answer arrives as text fragments in `choices[0].delta.content`, followed by
 `data: [DONE]`. The endpoint requires `"stream": true`. For Ternary, start the
 server with the Ternary model directory and use `millie-2-ternary` in the request.
 
+### Flash preview
+
+Start the same launcher with the directory containing the eight
+`Millie-2-Flash-preview` GGUF shards and `flash-router.bin`. The first shard
+contains the tokenizer. For API requests, use `millie-2-flash-preview` as
+the model ID. Flash accepts up to 1,048,576 tokens including the requested
+output. Generation uses the trained lookahead router with 64 eligible experts per layer,
+a +0.5 residency bias and zero exceptions. On iPhones with 7 GB to under 9 GB
+of physical memory, the eligible set is 48. Below 7 GB, it is 24 with a +1.5
+bias and one cold-expert exception. Apple Metal streams older attention blocks from disk. Linux and Windows use native attention with Q8 keys and values. Memory requirements increase with prompt length on these platforms. The desktop launcher accepts `--context` on Linux and Windows to set a smaller limit.
+
+The server caches the system prefix and conversation prefix. Clients can
+supply a stable `conversation_id` to retain separate conversations across
+restarts. The final streaming event reports reused input tokens in
+`usage.prompt_tokens_details.cached_tokens`.
+
+Start Flash from a macOS runtime installation with
+
+```sh
+bin/millie-chat /path/to/Millie-2-Flash-preview
+```
+
+Flash uses the BF16 hyperconnection weights from the published model. On macOS, pass `--flash-hc q8` to select Q8. The runtime keeps a separate prefix cache for each precision. `GET /props` reports the active precision under `runtime.hyperconnection_precision`.
+
+Streaming Flash requests accept a numeric `thinking_budget` (also accepted inside `vllm_xargs`). Zero is the default. A positive budget enables reasoning with `reasoning_effort` set to `low` by default, or explicitly to `high` or `xhigh`. The server streams reasoning in `delta.reasoning_content` and the answer in `delta.content`.
+
+On Linux, run `bin/millie-chat /path/to/Millie-2-Flash-Preview-2026-12-05`. On Windows, run `py bin/millie-chat.py C:\models\Millie-2-Flash-Preview-2026-12-05` from the extracted package. Windows selects the CPU kernels supported by the processor. The launcher uses the Vulkan GPU selected by `--device` when available.
+
+Flash selects weight placement from available GPU memory. Use `--gpu-budget-mib 8192` to target an 8 GiB allocation on a shared card. With limited VRAM, dense layers stay on the GPU and selected experts stream from the host into a reusable GPU cache. Longer prompts need additional KV and compute memory. The allocation target is calibrated for short contexts. For manual control, use one of these configurations:
+
+| Configuration | Options |
+| --- | --- |
+| GPU compute with a 4 GiB cache for routed experts | `--n-cpu-moe 40 --expert-cache-mib 4096` |
+| CPU computation for the first 20 layers’ routed experts | `--n-cpu-moe 20` |
+| Offload 24 model layers to the GPU | `--gpu-layers 24` |
+| CPU only | `--gpu-layers 0` |
+
+The weight cache is independent of the trained 64-expert routing policy. `/props` reports the active backend, placement, cache size and CPU thread count. Use `--threads N` to set CPU compute threads. The portable Flash engine is based on llama.cpp revision `59b716523f1ba73be12a9f0f51eb4c072b7fa523`.
+
+To build the standalone iPhone runtime from the source archive, run
+
+```sh
+cmake -S tools/millie2/apple/flash -B build/flash-ios \
+  -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build/flash-ios --target MillieFlashRuntime
+cmake --install build/flash-ios --prefix "$PWD/build/flash-ios-install"
+```
+
+Embed and sign `Frameworks/MillieFlashRuntime.framework` in the host.
+`Session.h` exposes tokenization, prompt preparation, streamed replies and
+cache deletion. Pass the first GGUF shard, the framework's bundled
+`metal-profile.json` and a writable cache directory scoped to the installed
+weights and router. Serialize requests to the session. Use the same
+`conversationId` across turns and set `cacheTurn` to save the user turn
+during generation.
+
 ### Connect Millie CLI
 
 With the local server running, open a second terminal in the extracted runtime
@@ -132,7 +190,7 @@ The Vulkan runner accepts the same file as its token input. Pass the matching MT
 decoding. An explicit `draft_tokens` in the request overrides that default. Decode the runner's single-request JSON output with
 the same `prompt.py decode` command.
 
-## Context and YaRN
+## Q3 and Ternary context and YaRN
 
 Streamed attention controls KV residency. YaRN selects the rotary scaling
 factor independently and defaults to 1 (native 262,144-token context).
