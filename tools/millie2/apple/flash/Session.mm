@@ -11,6 +11,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 #include <map>
+#include <sys/stat.h>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -31,6 +32,7 @@ extern "C" void phone_verify_file_mode(int);
 extern "C" void phone_history_advance(llama_context *,int);
 extern "C" void phone_flash_prompt_seeds(uint8_t *);
 extern "C" void phone_begin_seeded_prompt(const llama_model *,const uint8_t *,size_t,bool);
+extern "C" void ggml_metal_env_reset(void);
 
 namespace {
 namespace fs = std::filesystem;
@@ -157,6 +159,60 @@ size_t match(const fs::path &dir,const Tokens &ids) {
     return count;
 }
 
+// The legacy slot already contains its token key. Rename it in place on upgrade.
+void migrateSystemPrefix(const fs::path &cache) {
+    const auto legacy=cache/"system";
+    if(!fs::exists(legacy))return;
+    if(!fs::exists(legacy/"tokens")){fs::remove_all(legacy);return;}
+    const auto bytes=fs::file_size(legacy/"tokens");
+    if(bytes && bytes<=limit*sizeof(llama_token) && bytes%sizeof(llama_token)==0){
+        Tokens ids(bytes/sizeof(llama_token));
+        std::ifstream input(legacy/"tokens",std::ios::binary);
+        if(!input.read(reinterpret_cast<char *>(ids.data()),bytes))
+            throw std::runtime_error("Could not read the legacy Flash system prefix");
+        if(millie_flash_prefix_matches_length(legacy.c_str(),ids.size())){
+            const auto dest=cache/("system-"+digest(ids.data(),bytes));
+            if(!fs::exists(dest)){fs::rename(legacy,dest);return;}
+            if(match(dest,ids)!=ids.size()){
+                if(renameatx_np(AT_FDCWD,legacy.c_str(),AT_FDCWD,dest.c_str(),RENAME_SWAP))
+                    throw std::runtime_error("Could not migrate the legacy Flash system prefix");
+            }
+        }
+    }
+    fs::remove_all(legacy);
+}
+
+// Allocated bytes, not apparent size: archive files are sparse.
+uint64_t allocatedBytes(const fs::path &dir) {
+    uint64_t total=0;
+    std::error_code error;
+    for(fs::recursive_directory_iterator it(dir,error),end;!error && it!=end;it.increment(error)){
+        struct stat info;
+        if(!lstat(it->path().c_str(),&info) && S_ISREG(info.st_mode))total+=uint64_t(info.st_blocks)*512;
+    }
+    return total;
+}
+
+void touch(const fs::path &dir) {
+    std::error_code ignored;
+    fs::last_write_time(dir,fs::file_time_type::clock::now(),ignored);
+}
+
+bool evictable(const fs::path &entry) {
+    const auto name=entry.filename().string();
+    return name.rfind("system-",0)==0 || name.rfind("chat-",0)==0;
+}
+
+// Default 32 GiB. MILLIE_FLASH_CACHE_GIB=0 disables eviction.
+uint64_t cacheBudget() {
+    const char *value=getenv("MILLIE_FLASH_CACHE_GIB");
+    if(!value || !*value)return 32ULL<<30;
+    char *end=nullptr;
+    const double gib=strtod(value,&end);
+    if(end==value || *end || !(gib>=0) || gib>1e6)throw std::invalid_argument("MILLIE_FLASH_CACHE_GIB must be a number of GiB");
+    return uint64_t(gib*double(1ULL<<30));
+}
+
 struct InvalidSavedPrefix : std::runtime_error {using std::runtime_error::runtime_error;};
 
 struct WorkingDirectory {
@@ -196,8 +252,11 @@ struct LongContextProfile {
         // Drop extra prefetch slots for streaming, preserving a smaller phone's
         // existing memory budget when its logical resident set is larger.
         const std::string capacity=slots && atoi(slots)>0 && atoi(slots)<atoi(eligible)?slots:eligible;
+        // Interleaved archive prefill reads through Metal I/O.
+        const bool metalIO=getenv("PHONE_HISTORY_METAL_IO")!=nullptr;
         for(const auto &[key,value]:std::initializer_list<std::pair<const char *,const char *>>{
                 {"PHONE_PHYSICAL_SLOTS",capacity.c_str()},{"PHONE_INTERLEAVED_ARCHIVE_PREFILL","1"},{"PHONE_RBA_TILE_ADMIT","1"}}){
+            if(!metalIO && !strcmp(key,"PHONE_INTERLEAVED_ARCHIVE_PREFILL"))continue;
             const char *old=getenv(key);
             previous[key]=old?std::optional<std::string>(old):std::nullopt;
             setenv(key,value,1);
@@ -255,6 +314,8 @@ struct Sequence {
     BOOL _ownsModel;
     std::map<std::string,std::optional<std::string>> _environment;
     std::atomic_bool _cancelled;
+    BOOL (^_shouldStop)(void);
+    uint64_t _cacheBudget;
 }
 - (instancetype)initWithPath:(NSString *)path profile:(NSURL *)profile cache:(NSURL *)cache {
     return [self initWithPath:path profile:profile cache:cache hyperconnectionPrecision:nil];
@@ -319,6 +380,13 @@ struct Sequence {
         env[@"PHONE_BF16_HC_PROJECT"]=@"1";
         env[@"PHONE_SHORT_PREFILL_EXPERTS"]=@"1";
     }
+    if (NSProcessInfo.processInfo.physicalMemory >= (24ULL << 30)) {
+        // Copy archived K/V from the page cache on the CPU. Uncached Metal I/O
+        // waits on the SSD for every batch after the first 8,192 tokens.
+        [env removeObjectForKey:@"PHONE_HISTORY_UNCACHED_RECORDS"];
+        [env removeObjectForKey:@"PHONE_HISTORY_METAL_IO"];
+        [env removeObjectForKey:@"PHONE_HISTORY_METAL_PREFILL_ONLY"];
+    }
 #endif
     if(_bf16Prefill){
         env[@"PHONE_PREFILL_READ"]=@"4";
@@ -341,6 +409,7 @@ struct Sequence {
         _environment[name]=old?std::optional<std::string>(old):std::nullopt;
         setenv(name,[env[key] UTF8String],1);
     }
+    ggml_metal_env_reset();
     fs::path first(path.fileSystemRepresentation);
     _cache=cache.fileSystemRepresentation;
     if(env[@"PHONE_FLASH_ONE_EXEMPT"])_cache/="bias1.5-one-exempt";
@@ -360,6 +429,10 @@ struct Sequence {
         if(name.rfind("work-",0)==0 && entry.is_directory())fs::remove_all(entry.path());
     }
     [[NSURL fileURLWithFileSystemRepresentation:_cache.c_str() isDirectory:YES relativeToURL:nil] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    // Earlier versions kept one shared system prefix. Prefixes are now keyed by content.
+    migrateSystemPrefix(_cache);
+    _cacheBudget=cacheBudget();
+    [self trimCacheKeeping:std::vector<fs::path>()];
     llama_backend_init();
     auto params=llama_model_default_params();
     const auto cpu=ggml_backend_cpu_buffer_type();
@@ -398,6 +471,7 @@ struct Sequence {
     for(auto &[key,old]:_environment){
         if(old)setenv(key.c_str(),old->c_str(),1);else unsetenv(key.c_str());
     }
+    ggml_metal_env_reset();
     if(_ownsModel)modelInUse.store(false);
 }
 - (fs::path)chatPath:(NSString *)chat {
@@ -425,7 +499,42 @@ struct Sequence {
     _pendingPrefix.reset();
     _completedTurn.reset();
     _previousTurn.reset();
-    fs::remove_all(_cache/"system");
+    std::vector<fs::path> prefixes;
+    for(const auto &entry:fs::directory_iterator(_cache)){
+        const auto name=entry.path().filename().string();
+        if(name.rfind("system-",0)==0)prefixes.push_back(entry.path());
+    }
+    for(const auto &path:prefixes)fs::remove_all(path);
+}
+// Remove the least recently used prefixes until the cache fits its budget.
+// Directories this request reads or writes are kept.
+- (void)trimCacheKeeping:(const std::vector<fs::path> &)keep {
+    if(!_cacheBudget)return;
+    struct Entry {fs::file_time_type used;uint64_t bytes;fs::path path;};
+    std::vector<Entry> entries;
+    uint64_t total=0;
+    std::error_code error;
+    for(fs::directory_iterator it(_cache,error),end;!error && it!=end;it.increment(error)){
+        if(!it->is_directory() || !evictable(it->path()))continue;
+        const uint64_t bytes=allocatedBytes(it->path());
+        total+=bytes;
+        std::error_code timeError;
+        auto used=fs::last_write_time(it->path(),timeError);
+        if(std::find(keep.begin(),keep.end(),it->path())==keep.end())
+            entries.push_back({timeError?fs::file_time_type::min():used,bytes,it->path()});
+    }
+    if(total<=_cacheBudget)return;
+    std::sort(entries.begin(),entries.end(),[](const Entry &a,const Entry &b){return a.used<b.used;});
+    for(const auto &entry:entries){
+        if(total<=_cacheBudget)break;
+        if(entry.path==_pendingChat)_pendingPrefix.reset();
+        if(entry.path==_completedChat)_completedTurn.reset();
+        if(entry.path==_previousChat)_previousTurn.reset();
+        std::error_code removeError;
+        fs::remove_all(entry.path,removeError);
+        if(removeError){NSLog(@"Could not evict Flash prefix: %s",removeError.message().c_str());continue;}
+        total-=std::min(total,entry.bytes);
+    }
 }
 - (void)cancel {_cancelled.store(true);}
 - (NSDictionary *)prepareSystemPrompt:(NSDictionary *)request {
@@ -438,13 +547,26 @@ struct Sequence {
 - (NSDictionary *)reply:(NSDictionary *)request delta:(void (^)(NSString *))emit {
     return [self process:request saveSystem:NO generate:YES delta:emit];
 }
+- (BOOL)stopRequested {
+    if(!_cancelled && _shouldStop && _shouldStop())_cancelled=true;
+    return _cancelled;
+}
 - (NSDictionary *)process:(NSDictionary *)request saveSystem:(BOOL)system generate:(BOOL)generate delta:(void (^)(NSString *))emit {
     _cancelled=false;
+    _shouldStop=request[@"shouldStop"];
+    NSDictionary *result=nil;
     try {
-        return [self run:request saveSystem:system generate:generate delta:emit cold:NO];
-    } catch(const InvalidSavedPrefix &) {
-        return [self run:request saveSystem:system generate:generate delta:emit cold:YES];
+        try {
+            result=[self run:request saveSystem:system generate:generate delta:emit cold:NO];
+        } catch(const InvalidSavedPrefix &) {
+            result=[self run:request saveSystem:system generate:generate delta:emit cold:YES];
+        }
+    } catch(...) {
+        _shouldStop=nil;
+        throw;
     }
+    _shouldStop=nil;
+    return result;
 }
 - (NSDictionary *)run:(NSDictionary *)request saveSystem:(BOOL)system generate:(BOOL)generate delta:(void (^)(NSString *))emit cold:(BOOL)cold {
     const auto *vocab=llama_model_get_vocab(_model);
@@ -456,10 +578,14 @@ struct Sequence {
        [requested doubleValue]!=[requested longLongValue] || [requested longLongValue]<1 ||
        [requested longLongValue]>limit-int(ids.size())))
         throw std::runtime_error("Requested output exceeds the available Flash context or is invalid");
-    const int budget=generate?(requested?requested.intValue:4096):0;
+    const int budget=generate?(requested?requested.intValue:limit-int(ids.size())):0;
     const auto start=std::chrono::steady_clock::now();
     NSString *chat=request[@"conversationId"];
-    fs::path systemPath=_cache/"system",source=systemPath,dest=system || !chat.length?systemPath:[self chatPath:chat];
+    // Each distinct system prompt and tool list keeps its own prefix, so
+    // conversations with different instructions do not evict each other.
+    const Tokens systemTokens=system?ids:format(vocab,request,false,true,nullptr,_textTokens);
+    const fs::path systemPath=_cache/("system-"+digest(systemTokens.data(),systemTokens.size()*sizeof(llama_token)));
+    fs::path source=systemPath,dest=system || !chat.length?systemPath:[self chatPath:chat];
     const size_t systemMatch=cold?0:match(systemPath,ids);
     const size_t chatMatch=!cold && !system && chat.length?match(dest,ids):0;
     size_t reused=std::max(systemMatch,chatMatch);
@@ -502,6 +628,8 @@ struct Sequence {
             reused=completed;
         }
     }
+    if(reused)touch(source);
+    [self trimCacheKeeping:std::vector<fs::path>{systemPath,dest,source}];
     if(!generate && reused==ids.size() && source==dest)
         return @{@"status":@"loaded",@"promptTokens":@(reused),@"promptTokensDecoded":@0,@"promptTokensReused":@(reused),@"promptEvalMillis":@0};
     auto workingCopy=std::make_unique<WorkingDirectory>(_cache);
@@ -549,14 +677,13 @@ struct Sequence {
             captures[int(length)].push_back(path);
     };
     if(generate){
-        const Tokens prefix=format(vocab,request,false,true,nullptr,_textTokens);
-        if(prefix.size()<=ids.size() && std::equal(prefix.begin(),prefix.end(),ids.begin()))
-            capture(prefix.size(),systemPath,systemMatch);
+        if(systemTokens.size()<=ids.size() && std::equal(systemTokens.begin(),systemTokens.end(),ids.begin()))
+            capture(systemTokens.size(),systemPath,systemMatch);
         if([request[@"cacheTurn"] boolValue] && chat.length)capture(turnEnd,dest,chatMatch);
     }
     const bool retainInputBlock=generate && chat.length && ![request[@"cacheTurn"] boolValue];
     std::unique_ptr<WorkingDirectory> inputBlock;
-    while(pos<int(ids.size()) && !_cancelled){
+    while(pos<int(ids.size()) && ![self stopRequested]){
         // Bound the archived query union and leave room for the four live tail rows.
         const int archiveWidth=_bf16Prefill?(pos<65536?4:32):4;
         const int count=_bf16Prefill && pos<8192?std::min(_liveBatchLimit,8192-pos):archiveWidth-pos%archiveWidth;
@@ -609,6 +736,15 @@ struct Sequence {
         return @{@"status":@"saved",@"promptTokens":@(pos),@"promptTokensDecoded":@(pos-reused),@"promptTokensReused":@(reused),@"promptEvalMillis":@(millis)};
     }
     std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> sampler(llama_sampler_chain_init(llama_sampler_chain_default_params()),llama_sampler_free);
+    if(![request[@"toolSchemas"] count]){
+        // Without tool definitions a generated <tool_call> has no valid target.
+        Tokens marker;
+        append(marker,vocab,@"<tool_call>",true);
+        if(marker.size()==1){
+            const llama_logit_bias ban{marker[0],-INFINITY};
+            llama_sampler_chain_add(sampler.get(),llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab),1,&ban));
+        }
+    }
     llama_sampler_chain_add(sampler.get(),llama_sampler_init_top_k(20));
     llama_sampler_chain_add(sampler.get(),llama_sampler_init_top_p(0.95f,1));
     llama_sampler_chain_add(sampler.get(),llama_sampler_init_dist(request[@"seed"]?[request[@"seed"] unsignedIntValue]:LLAMA_DEFAULT_SEED));
@@ -640,7 +776,7 @@ struct Sequence {
     NSMutableString *replyText=retainReply ? [NSMutableString string] : nil;
     Tokens evaluatedReply;
     std::string pending;
-    while(!_cancelled && pos<limit && count<budget){
+    while(![self stopRequested] && pos<limit && count<budget){
         forcedClose |= thinking && thinkingTokens>=thinkingBudget;
         auto id=thinking && forcedClose ? close[0] : llama_sampler_sample(sampler.get(),sequence.ctx,-1);
         if(llama_vocab_is_eog(vocab,id)){

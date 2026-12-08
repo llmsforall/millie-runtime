@@ -88,9 +88,10 @@ int main(int argc, char **argv) {
                     }
                     const auto tools = body.value("tools", Json::array());
                     auto ids = tokenizer.encode(millie2::render(body, chatTemplate));
-                    const int maxTokens = millie2::completionBudget(body, 4096);
-                    if (ids.empty()
-                        || ids.size() + maxTokens > size_t(std::min(1000000, 262144 * yarn))) {
+                    int maxTokens = millie2::completionBudget(body, 4096);
+                    const size_t context = size_t(std::min(1000000, 262144 * yarn));
+                    if (!maxTokens && ids.size() < context) maxTokens = int(std::min<size_t>(4096, context - ids.size()));
+                    if (ids.empty() || ids.size() + maxTokens > context) {
                         throw std::invalid_argument("Invalid prompt or output budget");
                     }
                     nm::J generation = {{"quant", quant}, {"prompt_ids", ids}, {"yarn_factor", yarn},

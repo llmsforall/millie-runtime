@@ -79,7 +79,9 @@ inline Json chatRequest(const Json &body) {
         throw std::invalid_argument("Positive thinking_budget requires reasoning effort low, high or xhigh");
     Json request={{"promptTemplate",{{"systemPrompt",system},{"thinkingBudgetTokens",thinkingBudget},{"reasoningEffort",thinkingBudget?effort:"off"}}},
                   {"messages",std::move(turns)},{"toolSchemas",std::move(schemas)},{"cacheTurn",true},{"streamThinking",true},
-                  {"max_tokens",max},{"conversationId",body.value("conversation_id",std::string("default"))}};
+                  {"conversationId",body.value("conversation_id",std::string("default"))}};
+    // Without max_tokens the reply may run to the end of the context.
+    if(max)request["max_tokens"]=max;
     if(body.contains("seed")){
         const auto &seed=body.at("seed");
         if(!seed.is_number_unsigned() || seed.get<uint64_t>()>UINT32_MAX)throw std::invalid_argument("Invalid sampler seed");

@@ -3,7 +3,6 @@
 #include "jinja/parser.h"
 #include <fstream>
 #include <functional>
-#include <regex>
 
 namespace millie2 {
 using Json=nlohmann::ordered_json;
@@ -56,31 +55,76 @@ class ChatStream {
     std::string completionId;
     int callIndex=0;
     std::function<void(Json)> emit;
-    void tool(const std::string& text) {
-        static const std::regex fn(R"(<function=([^>]+)>([\s\S]*?)</function>)");
-        static const std::regex param(R"(<parameter=([^>]+)>([\s\S]*?)</parameter>)");
-        std::smatch match;
-        if(!std::regex_search(text,match,fn)) throw std::runtime_error("Malformed generated tool call");
-        auto name=trim(match[1]);auto body=match[2].str();Json args=Json::object(),properties=Json::object();
-        for(auto& t:tools) if(t.at("function").value("name","")==name)
-            properties=t["function"].value("parameters",Json::object()).value("properties",Json::object());
-        for(std::sregex_iterator it(body.begin(),body.end(),param),end;it!=end;++it) {
-            auto key=trim((*it)[1]),value=(*it)[2].str();
-            // Remove the format's framing newline, preserving indentation and
-            // additional newlines inside string arguments (patches/code).
-            if(value.rfind("\r\n",0)==0)value.erase(0,2);else if(value.rfind("\n",0)==0)value.erase(0,1);
-            if(value.size()>=2&&value.compare(value.size()-2,2,"\r\n")==0)value.resize(value.size()-2);
-            else if(!value.empty()&&value.back()=='\n')value.pop_back();
-            auto type=properties.contains(key)?properties[key].value("type",Json("string")):Json("string");
-            bool stringType=type=="string",nullable=type=="null";
-            if(type.is_array())for(auto& item:type){stringType=stringType||item=="string";nullable=nullable||item=="null";}
-            if(nullable&&trim(value)=="null")args[key]=nullptr;
-            else if(stringType)args[key]=value;
-            else {auto parsed=Json::parse(value,nullptr,false);args[key]=parsed.is_discarded()?Json(value):parsed;}
+    // An open <tool_call>: its name and each parameter stream as they complete.
+    bool inCall=false,named=false;
+    int params=0;
+    Json properties;
+    Json argument(const std::string& key,std::string value) const {
+        // Remove the format's framing newline, preserving indentation and
+        // additional newlines inside string arguments (patches/code).
+        if(value.rfind("\r\n",0)==0)value.erase(0,2);else if(value.rfind("\n",0)==0)value.erase(0,1);
+        if(value.size()>=2&&value.compare(value.size()-2,2,"\r\n")==0)value.resize(value.size()-2);
+        else if(!value.empty()&&value.back()=='\n')value.pop_back();
+        auto type=properties.contains(key)?properties[key].value("type",Json("string")):Json("string");
+        bool stringType=type=="string",nullable=type=="null";
+        if(type.is_array())for(auto& item:type){stringType=stringType||item=="string";nullable=nullable||item=="null";}
+        if(nullable&&trim(value)=="null")return nullptr;
+        if(stringType)return value;
+        auto parsed=Json::parse(value,nullptr,false);
+        return parsed.is_discarded()?Json(value):parsed;
+    }
+    void arguments(const std::string& fragment) {
+        emit({{"tool_calls",Json::array({{{"index",callIndex-1},{"function",{{"arguments",fragment}}}}})}});
+    }
+    // Consumes what it can of an open call. Returns false when it needs more output.
+    bool call(bool final,bool truncated) {
+        auto incomplete=[&]{
+            if(final && !truncated)throw std::runtime_error("Incomplete generated tool call");
+            return false;
+        };
+        const auto close=pending.find("</tool_call>");
+        if(!named){
+            const auto at=pending.find("<function=");
+            const auto stop=at==std::string::npos?std::string::npos:pending.find('>',at);
+            if(stop==std::string::npos || (close!=std::string::npos && close<stop)){
+                if(close!=std::string::npos)throw std::runtime_error("Malformed generated tool call");
+                return incomplete();
+            }
+            const auto name=trim(pending.substr(at+10,stop-at-10));
+            properties=Json::object();
+            for(auto& t:tools) if(t.at("function").value("name","")==name)
+                properties=t["function"].value("parameters",Json::object()).value("properties",Json::object());
+            const auto index=callIndex++;
+            emit({{"tool_calls",Json::array({{{"index",index},{"id","call_"+completionId+"_"+std::to_string(index)},
+                {"type","function"},{"function",{{"name",name},{"arguments",""}}}}})}});
+            named=true;params=0;
+            pending.erase(0,stop+1);
+            return true;
         }
-        auto index=callIndex++;
-        emit({{"tool_calls",Json::array({{{"index",index},{"id","call_"+completionId+"_"+std::to_string(index)},
-            {"type","function"},{"function",{{"name",name},{"arguments",args.dump()}}}}})}});
+        const auto done=pending.find("</function>");
+        const auto param=pending.find("<parameter=");
+        if(param!=std::string::npos && (done==std::string::npos || param<done)){
+            const auto key=pending.find('>',param);
+            const auto value=key==std::string::npos?std::string::npos:pending.find("</parameter>",key);
+            if(value==std::string::npos || (done!=std::string::npos && value>done)){
+                // An unterminated parameter inside a closed function is dropped.
+                if(done!=std::string::npos){pending.erase(0,done);return true;}
+                return incomplete();
+            }
+            const auto name=trim(pending.substr(param+11,key-param-11));
+            arguments((params++?",":"{")+Json(name).dump()+":"+argument(name,pending.substr(key+1,value-key-1)).dump());
+            pending.erase(0,value+12);
+            return true;
+        }
+        if(done==std::string::npos){
+            if(close!=std::string::npos)throw std::runtime_error("Malformed generated tool call");
+            return incomplete();
+        }
+        if(close==std::string::npos)return incomplete();
+        arguments(params?"}":"{}");
+        pending.erase(0,close+12);
+        inCall=named=false;
+        return true;
     }
 public:
     ChatStream(std::string id, bool think, Json definitions, std::function<void(Json)> callback)
@@ -90,15 +134,18 @@ public:
     void feed(const std::string& bytes,bool final=false, bool truncated=false) {
         pending+=bytes;
         for(;;) {
+            if(inCall){
+                if(!call(final,truncated))return;
+                continue;
+            }
             const std::string marker=thinking?"</think>":"<tool_call>";
             auto at=pending.find(marker);
             if(at!=std::string::npos) {
                 if(at) emit({{thinking?"reasoning_content":"content",pending.substr(0,at)}});
-                pending.erase(0,at);
-                if(thinking){pending.erase(0,marker.size());thinking=false;continue;}
-                auto end=pending.find("</tool_call>");
-                if(end==std::string::npos){if(final && !truncated)throw std::runtime_error("Incomplete generated tool call");return;}
-                tool(pending.substr(0,end+12));pending.erase(0,end+12);continue;
+                pending.erase(0,at+marker.size());
+                if(thinking){thinking=false;continue;}
+                inCall=true;
+                continue;
             }
             size_t hold=0;
             if(!final) for(size_t n=1;n<marker.size()&&n<=pending.size();n++)

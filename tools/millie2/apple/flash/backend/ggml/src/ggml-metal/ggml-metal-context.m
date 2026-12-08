@@ -17,6 +17,9 @@
 #include <fcntl.h>
 #import "phone-route-vote.h"
 
+// Cached per graph, see ggml_metal_env.
+#define getenv(name) ggml_metal_env(name)
+
 #undef MIN
 #undef MAX
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -2146,6 +2149,7 @@ static enum ggml_status phone_stream_graph(ggml_metal_t ctx,struct ggml_cgraph *
 }
 
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    ggml_metal_env_reset();
     ctx->completed_tokens=NULL;ctx->completed_logits=NULL;ctx->copied_logits=NULL;
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);

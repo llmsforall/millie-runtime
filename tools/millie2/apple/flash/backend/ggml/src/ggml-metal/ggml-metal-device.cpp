@@ -11,6 +11,9 @@
 #include <string>
 #include <unordered_map>
 
+// Cached per graph, see ggml_metal_env.
+#define getenv(name) ggml_metal_env(name)
+
 struct ggml_metal_device_deleter {
     void operator()(ggml_metal_device_t ctx) {
         ggml_metal_device_free(ctx);
@@ -970,7 +973,7 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
     } else if (ne01 <= GGML_METAL_MMA_MANY_ROWS) {
         nsg = GGML_METAL_MMA_NSG_MID_ROWS;
     }
-    if(const char *groups=std::getenv("PHONE_MMA_GROUPS")){
+    if(const char *groups=getenv("PHONE_MMA_GROUPS")){
         int requested=std::atoi(groups);
         if(requested==1||requested==2||requested==4||requested==8)nsg=requested;
     }
@@ -989,7 +992,7 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
     const int64_t nt_smem   = GGML_METAL_MMA_SMEM_MAX/(int64_t) ggml_metal_mul_mv_mma_smem(res.nsg, 1, res.rt);
     const int64_t nt_rows   = ne01/(GGML_METAL_MIN_THREADGROUPS*GGML_METAL_MMA_TILE);
     int max_tiles=GGML_METAL_MMA_NT_MAX;
-    if(const char *tiles=std::getenv("PHONE_MMA_TILES")){
+    if(const char *tiles=getenv("PHONE_MMA_TILES")){
         int requested=std::atoi(tiles);
         if(requested==1||requested==2||requested==4)max_tiles=std::min(max_tiles,requested);
     }
@@ -1362,13 +1365,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     const int16_t r3 = (int16_t) (ne13 / ne03);
 
     if(tsrc0==GGML_TYPE_Q4_0){
-        const char *value=std::getenv("PHONE_DENSE_GROUPS");
+        const char *value=getenv("PHONE_DENSE_GROUPS");
         if(value){
             const int groups=std::atoi(value);
             if((groups==1||groups==2||groups==4||groups==8) && ne01%(groups*nr0)==0)nsg=groups;
         }
     }
-    const char *shape_tuning=std::getenv("PHONE_MV_SHAPE");
+    const char *shape_tuning=getenv("PHONE_MV_SHAPE");
     if(tsrc0==GGML_TYPE_Q4_0 && shape_tuning && strlen(shape_tuning)==3 && op->op==GGML_OP_MUL_MAT){
         const auto *original=op->src[0]->view_src?op->src[0]->view_src:op->src[0];
         const char *weight=original->name;
@@ -1382,7 +1385,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             }
         }
     }
-    if(tsrc0==GGML_TYPE_Q4_0 && std::getenv("PHONE_Q4_DOT") && ne01%(N_R0_Q4_0*nsg)==0 && op->src[1]->nb[1]%16==0)suffix="_phone";
+    if(tsrc0==GGML_TYPE_Q4_0 && getenv("PHONE_Q4_DOT") && ne01%(N_R0_Q4_0*nsg)==0 && op->src[1]->nb[1]%16==0)suffix="_phone";
     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
 
@@ -1691,7 +1694,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             }
     };
 
-    if (const char * value = std::getenv("PHONE_EXPERT_SIMDGROUPS")) {
+    if (const char * value = getenv("PHONE_EXPERT_SIMDGROUPS")) {
         // These kernels derive output row indices and lookup-table staging strides from FC_mul_mv_nsg.
         if (tsrc0==GGML_TYPE_Q4_K || tsrc0==GGML_TYPE_Q3_K || tsrc0==GGML_TYPE_IQ3_XXS ||
             tsrc0==GGML_TYPE_IQ4_XS || tsrc0==GGML_TYPE_IQ4_NL || tsrc0==GGML_TYPE_Q5_K) {
@@ -1712,8 +1715,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             }
         }
     }
-    if(tsrc0==GGML_TYPE_Q4_K && std::getenv("PHONE_DOWN_KERNEL") && ne01%(nsg*nr0)==0)suffix="_phone";
-    if(tsrc0==GGML_TYPE_IQ4_XS && std::getenv("PHONE_W4_SHUFFLE"))suffix="_phone";
+    if(tsrc0==GGML_TYPE_Q4_K && getenv("PHONE_DOWN_KERNEL") && ne01%(nsg*nr0)==0)suffix="_phone";
+    if(tsrc0==GGML_TYPE_IQ4_XS && getenv("PHONE_W4_SHUFFLE"))suffix="_phone";
     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_nsg=%d_split=%d", base, nsg, split);
 

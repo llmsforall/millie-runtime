@@ -69,6 +69,13 @@ int ggml_metal_mul_mv_mma_rt(const struct ggml_tensor * op);
 // the weights of K per simdgroup step of the few-row MMA kernel for a src0 type and rt src1 tiles, 0 if none takes the type
 int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt);
 
+// getenv scans the whole environment, and Metal encoding reads Flash settings
+// many times per graph. This returns the same result, cached until
+// ggml_metal_env_reset, which runs at the start of each graph compute.
+// Settings change only between graphs.
+char * ggml_metal_env(const char * name);
+void   ggml_metal_env_reset(void);
+
 #ifdef __cplusplus
 }
 #endif

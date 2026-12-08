@@ -6,7 +6,55 @@
 #include "ggml-backend-impl.h"
 
 #include <vector>
+#include <atomic>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_set>
+
+namespace {
+struct env_entry {
+    char *       name;
+    const char * value;
+    uint64_t     generation;
+};
+std::mutex                      env_mutex;
+env_entry                       env_table[1024];
+std::unordered_set<std::string> env_values; // interned, so returned pointers stay valid
+std::atomic<uint64_t>           env_generation{1};
+}
+
+void ggml_metal_env_reset(void) {
+    env_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+char * ggml_metal_env(const char * name) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (const char * p = name; *p; ++p) {
+        hash = (hash ^ (unsigned char) *p) * 1099511628211ULL;
+    }
+    const uint64_t generation = env_generation.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(env_mutex);
+    for (size_t i = 0; i < 1024; ++i) {
+        env_entry & entry = env_table[(hash + i) & 1023];
+        if (!entry.name) {
+            entry.name       = strdup(name);
+            entry.generation = 0;
+        } else if (strcmp(entry.name, name) != 0) {
+            continue;
+        }
+        if (entry.generation != generation) {
+            const char * value = getenv(name);
+            entry.value        = value ? env_values.insert(value).first->c_str() : nullptr;
+            entry.generation   = generation;
+        }
+        return const_cast<char *>(entry.value);
+    }
+    return getenv(name);
+}
+
+#define getenv(name) ggml_metal_env(name)
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
 // 512 run on the simdgroup kernel and need no threadgroup memory. The wider ones allocate
@@ -144,7 +192,7 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
 }
 
 bool phone_verify_mv(const struct ggml_tensor *op){
-    const char *mode=std::getenv("PHONE_VERIFY_MV");
+    const char *mode=getenv("PHONE_VERIFY_MV");
     if(!mode || op->src[1]->ne[1]!=4)return false;
     const auto *w=op->src[0];
     return atoi(mode)==3 || (atoi(mode)==1 && strstr(w->name,"ffn_gate_inp.weight")) ||
@@ -160,8 +208,8 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     // the batch shape goes into int16 function constants
     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
 
-    if(src0->type==GGML_TYPE_BF16 && src1->ne[1]<=5 && std::getenv("PHONE_COMPACT_ROUTER") && strstr(src0->name,".ffn_gate_inp.weight"))return false;
-    const char *threshold=std::getenv("PHONE_MMA_MIN");
+    if(src0->type==GGML_TYPE_BF16 && src1->ne[1]<=5 && getenv("PHONE_COMPACT_ROUTER") && strstr(src0->name,".ffn_gate_inp.weight"))return false;
+    const char *threshold=getenv("PHONE_MMA_MIN");
     const int min_rows=threshold ? std::atoi(threshold) : ggml_metal_mul_mv_mma_rows_min(src0->type);
     return ggml_metal_mul_mat_mma_type_ok(op) && batch_ok &&
         src1->type == GGML_TYPE_F32 && src1->ne[1] >= min_rows && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&

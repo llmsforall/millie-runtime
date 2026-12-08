@@ -55,6 +55,18 @@ supply a stable `conversation_id` to retain separate conversations across
 restarts. The final streaming event reports reused input tokens in
 `usage.prompt_tokens_details.cached_tokens`.
 
+On macOS, each distinct system prompt and tool list keeps its own cached
+prefix, so a new `conversation_id` with the same instructions starts from
+that prefix. The cache directory is limited to 32 GiB of allocated disk space
+by default. The least recently used prefixes are removed first. Set
+`MILLIE_FLASH_CACHE_GIB` before starting the server to change the limit, or
+to `0` to disable eviction. `DELETE /v1/conversations/{conversation_id}`
+removes one conversation's prefix.
+
+The macOS server runs one request at a time and queues the rest. A request
+whose client disconnects, while queued or during prompt processing or
+generation, stops at the next batch.
+
 Start Millie 2 Flash Preview from a macOS runtime installation with
 
 ```sh
@@ -77,6 +89,16 @@ The runtime selects weight placement from available GPU memory. Use `--gpu-budge
 | CPU only | `--gpu-layers 0` |
 
 The weight cache is independent of the trained 64-expert routing policy. `/props` reports the active backend, placement, cache size and CPU thread count. Use `--threads N` to set CPU compute threads. The portable Flash engine is based on llama.cpp revision `59b716523f1ba73be12a9f0f51eb4c072b7fa523`.
+
+To build the macOS server from source, run
+
+```sh
+cmake -S tools/millie2/apple/flash -B build/flash-mac \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
+cmake --build build/flash-mac --target millie-serve-flash
+cmake --install build/flash-mac --prefix "$PWD/flash-mac"
+flash-mac/bin/millie-chat /path/to/Millie-2-Flash-Preview-2026-12-05
+```
 
 To build the standalone iPhone runtime from the source archive, run
 
@@ -119,8 +141,10 @@ already-running chat server `vllm`.
 For a browser client, pass its exact origin to the launcher, for example
 `--cors-origin http://localhost:3000`. Browser access is opt-in. Streaming
 chat accepts `max_completion_tokens` as an alias for `max_tokens`. If both
-are supplied, `max_tokens` takes precedence. When generation reaches the
-limit, the final event reports `finish_reason: "length"`. During a long
+are supplied, `max_tokens` takes precedence. Without either, a Flash reply
+may continue to the end of the context. Q3 and Ternary replies stop at 4,096
+tokens or the end of the context. When generation reaches the limit, the
+final event reports `finish_reason: "length"`. During a long
 prefill, the server sends an SSE keep-alive comment every 15 seconds.
 
 

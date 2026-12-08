@@ -1,7 +1,11 @@
 #pragma once
 #include "apple/Chat.hpp"
 #include "cpp-httplib/httplib.h"
+#include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <functional>
+#include <type_traits>
 #include <iostream>
 #include <condition_variable>
 #include <cstdlib>
@@ -60,9 +64,11 @@ inline void chatMetadata(httplib::Server& server, const std::string& alias,
     });
 }
 
+// Returns 0 when the request sets no limit, so the reply may use the rest of the context.
 inline int completionBudget(const Json& body, int maximum) {
     const char* field = body.contains("max_tokens") ? "max_tokens" : "max_completion_tokens";
-    const Json value = body.value(field, Json(256u));
+    if (!body.contains(field) || body.at(field).is_null()) return 0;
+    const Json& value = body.at(field);
     if (!value.is_number_unsigned() || value.get<uint64_t>() == 0 || value.get<uint64_t>() > static_cast<uint64_t>(maximum))
         throw std::invalid_argument(std::string(field) + " must be in 1.." + std::to_string(maximum));
     return value.get<int>();
@@ -106,7 +112,27 @@ struct ChatUsage {
     size_t prompt, completion, cached;
 };
 
-// generate owns the backend-specific session and calls emit once per sampled token.
+// Polls the client socket at most every 250 ms. Backends call it between
+// batches so a closed request stops prefill or decode instead of finishing.
+class DisconnectProbe {
+    httplib::DataSink& sink;
+    std::chrono::steady_clock::time_point checked{};
+    std::atomic_bool gone{false};
+public:
+    explicit DisconnectProbe(httplib::DataSink& sink) : sink(sink) {}
+    bool operator()() {
+        if (gone) return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - checked < std::chrono::milliseconds(250)) return false;
+        checked = now;
+        if (sink.is_writable && !sink.is_writable()) gone = true;
+        return gone;
+    }
+};
+
+// generate owns the backend-specific session and calls emit once per sampled
+// token. A generate that also takes a std::function<bool()> receives a probe
+// that turns true once the client has gone away.
 template<class Generate>
 bool streamTextReply(httplib::DataSink& sink, const std::string& requestId, const std::string& alias,
                  bool thinking, const Json& tools, size_t maxTokens,
@@ -123,11 +149,20 @@ bool streamTextReply(httplib::DataSink& sink, const std::string& requestId, cons
         send(chunk({{"role", "assistant"}}));
         ChatStream parser(requestId, thinking, tools, [&](Json delta) { send(chunk(std::move(delta))); });
         PrefillKeepalive keepalive(sink);
-        auto usage = generate([&](const std::string& text) {
+        auto emit = [&](const std::string& text) {
             keepalive.stop();
             parser.feed(text);
-        });
+        };
+        DisconnectProbe probe(sink);
+        std::function<bool()> disconnected = [&] { return probe(); };
+        ChatUsage usage;
+        if constexpr (std::is_invocable_v<Generate&, decltype(emit)&, std::function<bool()>&>) {
+            usage = generate(emit, disconnected);
+        } else {
+            usage = generate(emit);
+        }
         keepalive.stop();
+        if (probe()) throw std::runtime_error("Client disconnected");
         const bool atLimit = usage.completion == maxTokens;
         parser.feed("", true, atLimit);
         auto reason = atLimit ? "length" : parser.hasCalls() ? "tool_calls" : "stop";
