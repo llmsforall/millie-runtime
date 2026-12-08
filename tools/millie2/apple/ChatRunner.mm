@@ -60,7 +60,8 @@ int main(int argc, char **argv) {
                 options["resident_tokens"] = profile->residentTokens;
                 options["bias_std"] = profile->bias;
             }
-            millie2::chatMetadata(server, alias, manifest.at("model_sha256"), std::min(1000000, 262144 * yarn), options);
+            const size_t context = attention == "native" ? 4096 : std::min(1000000, 262144 * yarn);
+            millie2::chatMetadata(server, alias, manifest.at("model_sha256"), context, options);
             server.Post("/tokenize", [&](const httplib::Request &request, httplib::Response &response) { @autoreleasepool {
                 try {
                     const auto body = Json::parse(request.body);
@@ -88,10 +89,13 @@ int main(int argc, char **argv) {
                     }
                     const auto tools = body.value("tools", Json::array());
                     auto ids = tokenizer.encode(millie2::render(body, chatTemplate));
-                    int maxTokens = millie2::completionBudget(body, 4096);
-                    const size_t context = size_t(std::min(1000000, 262144 * yarn));
-                    if (!maxTokens && ids.size() < context) maxTokens = int(std::min<size_t>(4096, context - ids.size()));
-                    if (ids.empty() || ids.size() + maxTokens > context) {
+                    int maxTokens = millie2::completionBudget(body, 262144);
+                    if (ids.empty() || ids.size() >= context) {
+                        throw std::invalid_argument("Invalid prompt or output budget");
+                    }
+                    const size_t remaining = context - ids.size();
+                    if (!maxTokens) maxTokens = int(std::min<size_t>(4096, remaining));
+                    if (size_t(maxTokens) > remaining) {
                         throw std::invalid_argument("Invalid prompt or output budget");
                     }
                     nm::J generation = {{"quant", quant}, {"prompt_ids", ids}, {"yarn_factor", yarn},
