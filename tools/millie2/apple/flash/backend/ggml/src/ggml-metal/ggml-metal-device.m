@@ -13,6 +13,9 @@
 
 #include <stdatomic.h>
 
+// Cached per graph, see ggml_metal_env.
+#define getenv(name) ggml_metal_env(name)
+
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
 #endif

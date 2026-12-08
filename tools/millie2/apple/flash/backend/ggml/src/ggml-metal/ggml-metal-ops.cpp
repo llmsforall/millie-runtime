@@ -16,6 +16,9 @@
 #include <limits>
 #include <cmath>
 
+// Cached per graph, see ggml_metal_env.
+#define getenv(name) ggml_metal_env(name)
+
 // threadgroups needed to fill the GPU
 // TODO: dedup
 static constexpr int64_t GGML_METAL_MIN_THREADGROUPS = 128;

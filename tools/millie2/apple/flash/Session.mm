@@ -32,6 +32,7 @@ extern "C" void phone_verify_file_mode(int);
 extern "C" void phone_history_advance(llama_context *,int);
 extern "C" void phone_flash_prompt_seeds(uint8_t *);
 extern "C" void phone_begin_seeded_prompt(const llama_model *,const uint8_t *,size_t,bool);
+extern "C" void ggml_metal_env_reset(void);
 
 namespace {
 namespace fs = std::filesystem;
@@ -228,8 +229,11 @@ struct LongContextProfile {
         // Drop extra prefetch slots for streaming, preserving a smaller phone's
         // existing memory budget when its logical resident set is larger.
         const std::string capacity=slots && atoi(slots)>0 && atoi(slots)<atoi(eligible)?slots:eligible;
+        // Interleaved archive prefill reads through Metal I/O.
+        const bool metalIO=getenv("PHONE_HISTORY_METAL_IO")!=nullptr;
         for(const auto &[key,value]:std::initializer_list<std::pair<const char *,const char *>>{
                 {"PHONE_PHYSICAL_SLOTS",capacity.c_str()},{"PHONE_INTERLEAVED_ARCHIVE_PREFILL","1"},{"PHONE_RBA_TILE_ADMIT","1"}}){
+            if(!metalIO && !strcmp(key,"PHONE_INTERLEAVED_ARCHIVE_PREFILL"))continue;
             const char *old=getenv(key);
             previous[key]=old?std::optional<std::string>(old):std::nullopt;
             setenv(key,value,1);
@@ -353,6 +357,13 @@ struct Sequence {
         env[@"PHONE_BF16_HC_PROJECT"]=@"1";
         env[@"PHONE_SHORT_PREFILL_EXPERTS"]=@"1";
     }
+    if (NSProcessInfo.processInfo.physicalMemory >= (24ULL << 30)) {
+        // Copy archived K/V from the page cache on the CPU. Uncached Metal I/O
+        // waits on the SSD for every batch after the first 8,192 tokens.
+        [env removeObjectForKey:@"PHONE_HISTORY_UNCACHED_RECORDS"];
+        [env removeObjectForKey:@"PHONE_HISTORY_METAL_IO"];
+        [env removeObjectForKey:@"PHONE_HISTORY_METAL_PREFILL_ONLY"];
+    }
 #endif
     if(_bf16Prefill){
         env[@"PHONE_PREFILL_READ"]=@"4";
@@ -375,6 +386,7 @@ struct Sequence {
         _environment[name]=old?std::optional<std::string>(old):std::nullopt;
         setenv(name,[env[key] UTF8String],1);
     }
+    ggml_metal_env_reset();
     fs::path first(path.fileSystemRepresentation);
     _cache=cache.fileSystemRepresentation;
     if(env[@"PHONE_FLASH_ONE_EXEMPT"])_cache/="bias1.5-one-exempt";
@@ -436,6 +448,7 @@ struct Sequence {
     for(auto &[key,old]:_environment){
         if(old)setenv(key.c_str(),old->c_str(),1);else unsetenv(key.c_str());
     }
+    ggml_metal_env_reset();
     if(_ownsModel)modelInUse.store(false);
 }
 - (fs::path)chatPath:(NSString *)chat {
