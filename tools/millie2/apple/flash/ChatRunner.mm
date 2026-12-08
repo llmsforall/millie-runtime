@@ -1,5 +1,6 @@
 #import "Session.h"
 #include "../../flash/ChatRequest.hpp"
+#include <functional>
 #include <mutex>
 
 namespace {
@@ -46,17 +47,31 @@ int main(int argc,char **argv) {
             auto body=Json::parse(req.body);
             NSDictionary *request=chatRequest(body);
             auto tools=body.value("tools",Json::array());
-            size_t budget=[request[@"max_tokens"] unsignedIntegerValue];
-            if([session promptLength:request]+budget>1048576)throw std::invalid_argument("Prompt and requested output exceed the 1M context");
+            const size_t prompt=[session promptLength:request];
+            if(prompt>=1048576)throw std::invalid_argument("Prompt fills the 1M context");
+            // Without max_tokens the reply may run to the end of the context.
+            size_t budget=request[@"max_tokens"]?[request[@"max_tokens"] unsignedIntegerValue]:1048576-prompt;
+            if(prompt+budget>1048576)throw std::invalid_argument("Prompt and requested output exceed the 1M context");
             res.set_chunked_content_provider("text/event-stream",[&,request,budget,tools=std::move(tools)](size_t,httplib::DataSink &sink){@autoreleasepool {
-                return millie2::streamTextReply(sink,"chatcmpl-"+std::string(NSUUID.UUID.UUIDString.UTF8String),alias,[request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue]>0,tools,budget,[&](auto emit){
+                return millie2::streamTextReply(sink,"chatcmpl-"+std::string(NSUUID.UUID.UUIDString.UTF8String),alias,[request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue]>0,tools,budget,[&](auto emit,std::function<bool()> &disconnected){
+                    // One request runs at a time. A client that leaves while
+                    // queued or during prefill releases the model at the next batch.
                     std::lock_guard guard(inference);
+                    if(disconnected())throw std::runtime_error("Client disconnected");
+                    NSMutableDictionary *current=[request mutableCopy];
+                    current[@"shouldStop"]=^BOOL{return disconnected();};
                     // Pin the formatted turn before appending the assistant generation marker.
-                    auto result=[session reply:request delta:^(NSString *piece){emit(std::string(piece.UTF8String));}];
+                    auto result=[session reply:current delta:^(NSString *piece){emit(std::string(piece.UTF8String));}];
                     size_t cached=[result[@"promptTokensReused"] unsignedIntegerValue];
                     return millie2::ChatUsage{[result[@"promptTokens"] unsignedIntegerValue],[result[@"estimatedTokens"] unsignedIntegerValue],cached};
                 });
             }});
+        }catch(const std::exception &e){millie2::respond(res,{{"error",{{"message",e.what()}}}},400);}}});
+        // Delete a conversation's cached prefix once a client is done with it.
+        server.Delete(R"(/v1/conversations/(.+))",[&](const auto &req,auto &res){@autoreleasepool {try{
+            std::lock_guard guard(inference);
+            [session discardConversation:text(req.matches[1].str())];
+            millie2::respond(res,{{"deleted",true}});
         }catch(const std::exception &e){millie2::respond(res,{{"error",{{"message",e.what()}}}},400);}}});
         if(!server.listen("127.0.0.1",port))throw std::runtime_error("Could not listen on localhost");
     }catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}}

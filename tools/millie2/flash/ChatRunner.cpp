@@ -238,8 +238,10 @@ static int serve(int argc,const char *const *argv){
         }catch(const std::exception &e){millie2::respond(res,{{"error",{{"message",e.what()}}}},400);}});
         server.Post("/v1/chat/completions",[&](const auto &req,auto &res){try{
             auto body=Json::parse(req.body);auto request=chatRequest(body);auto prompt=format(engine.vocab,request);
-            size_t budget=request.at("max_tokens");
+            if(prompt.ids.size()>=size_t(context))throw std::invalid_argument("Prompt fills the Flash context");
+            size_t budget=request.value("max_tokens",size_t(context)-prompt.ids.size());
             if(prompt.ids.size()+budget>size_t(context))throw std::invalid_argument("Requested output exceeds Flash context");
+            request["max_tokens"]=budget;
             auto tools=body.value("tools",Json::array());
             res.set_chunked_content_provider("text/event-stream",[&,budget,request=std::move(request),prompt=std::move(prompt),tools=std::move(tools)](size_t,httplib::DataSink &sink){
                 std::lock_guard guard(inference);
