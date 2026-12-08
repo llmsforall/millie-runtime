@@ -119,11 +119,32 @@ struct Engine {
         vocab=llama_model_get_vocab(model.get());
         millie_flash_router_reset();
     }
+    void grow(size_t capacity,size_t pos,llama_token next){
+        // The sampler has selected next, but the old sequence has not evaluated it.
+        // Spill state while replacing the context to avoid holding both KV caches in RAM.
+        const auto file=cache/"growing-sequence";
+        struct Cleanup {
+            fs::path path;
+            ~Cleanup(){std::error_code ec;fs::remove(path,ec);}
+        } cleanup{file};
+        Ages ages;
+        if(!millie_flash_router_state(ages.data(),ages.size(),int(pos),false) ||
+           !llama_state_seq_save_file(sequence->ctx.get(),file.u8string().c_str(),0,&next,1))
+            throw std::runtime_error("Could not save Flash context for growth");
+        sequence.reset();
+        auto larger=std::make_unique<Sequence>(model.get(),capacity,threads,expertCacheBytes,maxBatch);
+        llama_token saved=LLAMA_TOKEN_NULL;
+        size_t count=0;
+        if(!llama_state_seq_load_file(larger->ctx.get(),file.u8string().c_str(),0,&saved,1,&count) ||
+           count!=1 || saved!=next || !millie_flash_router_state(ages.data(),ages.size(),int(pos),true))
+            throw std::runtime_error("Could not restore Flash context after growth");
+        sequence=std::move(larger);
+    }
     template<class F>
-    millie2::ChatUsage reply(const Prompt &p,const Json &request,F emit){
-        const int budget=request.at("max_tokens").get<int>();
+    millie2::ChatUsage reply(const Prompt &p,const Json &request,size_t budget,F emit){
         auto chat=cache/("chat-"+key(request.at("conversationId").get<std::string>()));
-        const size_t capacity=p.ids.size()+budget;
+        const size_t limit=p.ids.size()+budget;
+        const size_t capacity=request.contains("max_tokens")?limit:p.ids.size()+std::min<size_t>(256,budget);
         const size_t allocated=sequence?llama_n_ctx(sequence->ctx.get()):0;
         const bool matches=liveChat==chat && !liveTokens.empty() && liveTokens.size()<p.ids.size() &&
             std::equal(liveTokens.begin(),liveTokens.end(),p.ids.begin());
@@ -181,7 +202,9 @@ struct Engine {
                 if(n<0)throw std::runtime_error("Could not decode Flash token");
             }
             emit(std::string(bytes.data(),n));
-            if(++produced<size_t(budget)){
+            if(++produced<budget){
+                const size_t current=llama_n_ctx(sequence->ctx.get());
+                if(pos>=current)grow(std::min(limit,current*2),pos,id);
                 sequence->step(&id,int(pos++),1,true);
                 evaluated.push_back(id);
             }
@@ -241,13 +264,12 @@ static int serve(int argc,const char *const *argv){
             if(prompt.ids.size()>=size_t(context))throw std::invalid_argument("Prompt fills the Flash context");
             size_t budget=request.value("max_tokens",size_t(context)-prompt.ids.size());
             if(prompt.ids.size()+budget>size_t(context))throw std::invalid_argument("Requested output exceeds Flash context");
-            request["max_tokens"]=budget;
             auto tools=body.value("tools",Json::array());
             res.set_chunked_content_provider("text/event-stream",[&,budget,request=std::move(request),prompt=std::move(prompt),tools=std::move(tools)](size_t,httplib::DataSink &sink){
                 std::lock_guard guard(inference);
                 return millie2::streamTextReply(sink,"chatcmpl-"+std::to_string(++id),alias,
                     request.at("promptTemplate").value("thinkingBudgetTokens",0)>0,tools,budget,
-                    [&](auto emit){return engine.reply(prompt,request,emit);});
+                    [&](auto emit){return engine.reply(prompt,request,budget,emit);});
             });
         }catch(const std::exception &e){millie2::respond(res,{{"error",{{"message",e.what()}}}},400);}});
         if(!server.listen("127.0.0.1",port))throw std::runtime_error("Could not listen on localhost");

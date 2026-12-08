@@ -159,6 +159,29 @@ size_t match(const fs::path &dir,const Tokens &ids) {
     return count;
 }
 
+// The legacy slot already contains its token key. Rename it in place on upgrade.
+void migrateSystemPrefix(const fs::path &cache) {
+    const auto legacy=cache/"system";
+    if(!fs::exists(legacy))return;
+    if(!fs::exists(legacy/"tokens")){fs::remove_all(legacy);return;}
+    const auto bytes=fs::file_size(legacy/"tokens");
+    if(bytes && bytes<=limit*sizeof(llama_token) && bytes%sizeof(llama_token)==0){
+        Tokens ids(bytes/sizeof(llama_token));
+        std::ifstream input(legacy/"tokens",std::ios::binary);
+        if(!input.read(reinterpret_cast<char *>(ids.data()),bytes))
+            throw std::runtime_error("Could not read the legacy Flash system prefix");
+        if(millie_flash_prefix_matches_length(legacy.c_str(),ids.size())){
+            const auto dest=cache/("system-"+digest(ids.data(),bytes));
+            if(!fs::exists(dest)){fs::rename(legacy,dest);return;}
+            if(match(dest,ids)!=ids.size()){
+                if(renameatx_np(AT_FDCWD,legacy.c_str(),AT_FDCWD,dest.c_str(),RENAME_SWAP))
+                    throw std::runtime_error("Could not migrate the legacy Flash system prefix");
+            }
+        }
+    }
+    fs::remove_all(legacy);
+}
+
 // Allocated bytes, not apparent size: archive files are sparse.
 uint64_t allocatedBytes(const fs::path &dir) {
     uint64_t total=0;
@@ -407,7 +430,7 @@ struct Sequence {
     }
     [[NSURL fileURLWithFileSystemRepresentation:_cache.c_str() isDirectory:YES relativeToURL:nil] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
     // Earlier versions kept one shared system prefix. Prefixes are now keyed by content.
-    fs::remove_all(_cache/"system");
+    migrateSystemPrefix(_cache);
     _cacheBudget=cacheBudget();
     [self trimCacheKeeping:std::vector<fs::path>()];
     llama_backend_init();
