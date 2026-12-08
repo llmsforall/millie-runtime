@@ -67,8 +67,8 @@ inline nm::J generate(const std::filesystem::path &modelPath,
         throw std::runtime_error("Prefix reuse requires stream_attention");
     }
     const int maxTokens = request.value("max_tokens", 8);
-    if (maxTokens < 0 || maxTokens > 4096 || (maxTokens == 0 && saveName.empty() && prefixName.empty())) {
-        throw std::runtime_error("max_tokens must be between 1 and 4096, or zero when saving a prefix");
+    if (maxTokens < 0 || maxTokens > 262144 || (maxTokens == 0 && saveName.empty() && prefixName.empty())) {
+        throw std::runtime_error("max_tokens must be between 1 and 262144, or zero when saving a prefix");
     }
     if (!std::filesystem::is_regular_file(modelPath)) {
         throw std::runtime_error("Missing Millie 2 GGUF at " + modelPath.string());

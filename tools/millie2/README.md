@@ -142,8 +142,10 @@ For a browser client, pass its exact origin to the launcher, for example
 `--cors-origin http://localhost:3000`. Browser access is opt-in. Streaming
 chat accepts `max_completion_tokens` as an alias for `max_tokens`. If both
 are supplied, `max_tokens` takes precedence. Without either, a Flash reply
-may continue to the end of the context. Q3 and Ternary replies stop at 4,096
-tokens or the end of the context. When generation reaches the limit, the
+may continue to the end of the context. Q3 and Ternary default to at most 4,096
+reply tokens. On Apple with streamed attention, an explicit output limit can be
+as high as 262,144 tokens as long as the prompt and reply fit in the context.
+Apple native attention allows 4,096 tokens for the prompt and reply combined. When generation reaches the limit, the
 final event reports `finish_reason: "length"`. During a long
 prefill, the server sends an SSE keep-alive comment every 15 seconds.
 
