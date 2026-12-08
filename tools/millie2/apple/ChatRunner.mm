@@ -88,7 +88,7 @@ int main(int argc, char **argv) {
                     }
                     const auto tools = body.value("tools", Json::array());
                     auto ids = tokenizer.encode(millie2::render(body, chatTemplate));
-                    const int maxTokens = millie2::completionBudget(body, 4096);
+                    const int maxTokens = millie2::completionBudget(body, 262144);
                     if (ids.empty()
                         || ids.size() + maxTokens > size_t(std::min(1000000, 262144 * yarn))) {
                         throw std::invalid_argument("Invalid prompt or output budget");
