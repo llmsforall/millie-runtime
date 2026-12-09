@@ -448,12 +448,18 @@ struct Sequence {
         }
     }
 #else
-    if (_bf16Prefill && NSProcessInfo.processInfo.physicalMemory >= (24ULL << 30)) {
+    const uint64_t ram=NSProcessInfo.processInfo.physicalMemory;
+    const char *configuredDraft=getenv("DF_MODEL");
+    if (ram<=(24ULL<<30) && (_wideQ8Prefill || (configuredDraft && *configuredDraft)) &&
+            [env[@"PHONE_PHYSICAL_SLOTS"] intValue]>48) {
+        env[@"PHONE_PHYSICAL_SLOTS"]=@"48";
+    }
+    if (_bf16Prefill && ram >= (24ULL << 30)) {
         env[@"PHONE_RETAIN_WEIGHTS"]=@"1";
         env[@"PHONE_BF16_HC_PROJECT"]=@"1";
         env[@"PHONE_SHORT_PREFILL_EXPERTS"]=@"1";
     }
-    if (NSProcessInfo.processInfo.physicalMemory >= (24ULL << 30)) {
+    if (ram >= (24ULL << 30)) {
         // Copy archived K/V from the page cache on the CPU. Uncached Metal I/O
         // waits on the SSD for every batch after the first 8,192 tokens.
         [env removeObjectForKey:@"PHONE_HISTORY_UNCACHED_RECORDS"];
