@@ -295,7 +295,7 @@ std::string draftFileIdentity(const char *path) {
 }
 
 std::string draftKey(const std::string &model, const Tokens &tokens, size_t count) {
-    const auto value=model+"/dflash/"+digest(tokens.data(),count*sizeof(llama_token));
+    const auto value=model+"/dflash/attention-input/"+digest(tokens.data(),count*sizeof(llama_token));
     return digest(value.data(),value.size());
 }
 
