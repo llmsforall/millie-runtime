@@ -297,3 +297,84 @@ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk512_dv512")]] kernel f
 template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk576_dv512")]] kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<bfloat, 576, 512, OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE>;
 
 #endif // GGML_METAL_HAS_TENSOR
+
+#if defined(GGML_METAL_HAS_TENSOR) && defined(GGML_METAL_HAS_BF16)
+
+template<uint key_tile,uint query_tile>
+kernel void phone_archive_score_tensor(
+        device float *queries, device const uchar *keys, device const int *,
+        device const float *live, device float *scores, constant uint *cfg,
+        uint2 block [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_threadgroup]]) {
+    constexpr uint heads = 4;
+    constexpr uint half_width = 64;
+    constexpr uint threads = 128;
+    constexpr uint head_rows = query_tile * heads;
+    constexpr uint tile_elements = key_tile * head_rows;
+    const uint first_key = block.x * key_tile;
+    const uint first_query = block.y * query_tile;
+
+    if (first_key >= cfg[0]) {
+        for (uint tile_pos = lane; tile_pos < key_tile * query_tile; tile_pos += threads) {
+            const uint key = first_key + tile_pos % key_tile;
+            const uint query = first_query + tile_pos / key_tile;
+            if (key < cfg[1]) scores[query * cfg[1] + key] = live[query * cfg[9] + key - cfg[0]];
+        }
+        return;
+    }
+
+    threadgroup bfloat key_halves[2 * key_tile * half_width];
+    threadgroup float dot_halves[2 * tile_elements];
+    for (uint i = lane; i < key_tile * half_width; i += threads) {
+        const uint key = first_key + i / half_width;
+        const uint column = i % half_width;
+        bfloat lo = bfloat(0);
+        bfloat hi = bfloat(0);
+        if (key < cfg[0]) {
+            device const uchar *record = keys + key * 132;
+            const float scale = float(*reinterpret_cast<device const half *>(record + 128));
+            lo = bfloat(float(as_type<char>(record[column])) * scale);
+            hi = bfloat(float(as_type<char>(record[column + half_width])) * scale);
+        }
+        key_halves[i] = lo;
+        key_halves[i + key_tile * half_width] = hi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(head_rows, key_tile, half_width, false, true, true,
+                                            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> multiply;
+    for (uint part = 0; part < 2; ++part) {
+        auto k = tensor(key_halves + part * key_tile * half_width, dextents<int32_t, 2>(half_width, key_tile));
+        auto q = tensor(queries + first_query * cfg[2] + part * half_width,
+                        dextents<int32_t, 2>(half_width, head_rows), array<int, 2>{1, int(cfg[3])});
+        auto dot = multiply.template get_destination_cooperative_tensor<decltype(q), decltype(k),float>();
+        multiply.run(q, k, dot);
+        auto tile = tensor(dot_halves + part * tile_elements, dextents<int32_t, 2>(key_tile, head_rows));
+        dot.store(tile);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint tile_pos = lane; tile_pos < key_tile * query_tile; tile_pos += threads) {
+        const uint local_key = tile_pos % key_tile;
+        const uint local_query = tile_pos / key_tile;
+        const uint key = first_key + local_key;
+        const uint query = first_query + local_query;
+        if (key >= cfg[1]) continue;
+        if (key >= cfg[0]) {
+            scores[query * cfg[1] + key] = live[query * cfg[9] + key - cfg[0]];
+            continue;
+        }
+        float value[heads];
+        for (uint head = 0; head < heads; ++head) {
+            const uint i = (local_query * heads + head) * key_tile + local_key;
+            value[head] = max(dot_halves[i] + dot_halves[i + tile_elements], 0.f);
+        }
+        scores[query * cfg[1] + key] = (((value[0] + value[1]) + value[2]) + value[3]) / 11.313708498984761f;
+    }
+}
+typedef decltype(phone_archive_score_tensor<32,8>) phone_archive_tensor_kernel;
+template [[host_name("phone_archive_score_tensor_append")]] kernel phone_archive_tensor_kernel phone_archive_score_tensor<32,8>;
+template [[host_name("phone_archive_score_tensor_append_wide")]] kernel phone_archive_tensor_kernel phone_archive_score_tensor<16,32>;
+#endif

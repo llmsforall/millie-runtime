@@ -462,6 +462,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                             live->ne[1]==q->ne[2] && node->ne[0]==index->ne[2]+live->ne[0]);
                 }
                 GGML_ASSERT(q->type==GGML_TYPE_F32 && q->ne[0]==128 && q->ne[1]==4 && index->type==GGML_TYPE_I8);
+                const auto *props=ggml_metal_device_get_props(ctx->dev);
+                const bool tensor_selector=append_live && index->ne[2]>=16384 && q->ne[2]%8==0 &&
+                    q->nb[2]==q->ne[1]*q->nb[1] && props->has_tensor && props->has_bfloat;
+                const bool wide_tensor=tensor_selector && q->ne[2]%32==0;
                 const uint32_t groups=getenv("PHONE_WIDE_ARCHIVE_INDEX")?8:1;
                 const bool four=!plan && q->ne[2]%4==0 && (append_live || getenv("PHONE_FOUR_SELECTOR_QUERIES"));
                 const uint32_t queries=four?4:(getenv("PHONE_Q8_PAIR_INDEX") && !plan && q->ne[2]%2==0?2:1);
@@ -476,6 +480,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 const bool words=!plan && !append_live && !four && index->ne[2]>=16384 && getenv("PHONE_WORD_SELECTOR_KEYS");
                 if(words)kernel=native_round?"phone_archive_score_q8_bfloat_words":"phone_archive_score_q8_words";
                 if(append_live)kernel=four?"phone_archive_score_q8_append_four":"phone_archive_score_q8_append";
+                if(tensor_selector)kernel=wide_tensor?"phone_archive_score_tensor_append_wide":"phone_archive_score_tensor_append";
                 ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,kernel));
                 if(staged){static bool seen=false;if(!seen){seen=true;puts("staged_full_selector_q8=1");}}
                 if(words){static bool seen=false;if(!seen){seen=true;puts("word_full_selector_q8=1");}}
@@ -485,7 +490,13 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 for(int j=0;j<4;++j)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(inputs[j]),j);
                 ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),4);
                 ggml_metal_encoder_set_bytes(ctx->enc,cfg,sizeof(cfg),5);
-                ggml_metal_encoder_dispatch_threadgroups(ctx->enc,(node->ne[0]+8*groups-1)/(8*groups),node->ne[1]/queries,1,32*groups,1,1);
+                if(tensor_selector) {
+                    const int keys=wide_tensor?16:32;
+                    const int queries=wide_tensor?32:8;
+                    ggml_metal_encoder_dispatch_threadgroups(ctx->enc,(node->ne[0]+keys-1)/keys,node->ne[1]/queries,1,128,1,1);
+                } else {
+                    ggml_metal_encoder_dispatch_threadgroups(ctx->enc,(node->ne[0]+8*groups-1)/(8*groups),node->ne[1]/queries,1,32*groups,1,1);
+                }
                 if(queries==2){static bool pair_seen=false;if(!pair_seen){pair_seen=true;puts("q8_archive_score_queries_per_tile=2");}}
                 static bool seen[2]={};if(!seen[!!plan]){seen[!!plan]=true;printf("packed_archive_selector_q8=%s\n",plan?"residents":"full");}
                 break;
