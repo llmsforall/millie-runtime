@@ -77,6 +77,8 @@ The model uses the BF16 hyperconnection weights from the published model. On mac
 
 Streaming requests accept a numeric `thinking_budget` (also accepted inside `vllm_xargs`). Zero is the default. A positive budget enables reasoning with `reasoning_effort` set to `low` by default, or explicitly to `high` or `xhigh`. The server streams reasoning in `delta.reasoning_content` and the answer in `delta.content`.
 
+Requests can set the sampling with `temperature` (0 to 2, default 1), `top_k` (an integer, 0 disables it, default 20), `top_p` (0 to 1, default 0.95), `min_p` (0 to 1, default 0) and `presence_penalty` (-2 to 2, default 0). An absent or null field keeps its default. The penalty applies to the last 64 tokens generated in the reply, reasoning included. A value outside its range returns HTTP 400.
+
 On Linux, run `bin/millie-chat /path/to/Millie-2-Flash-Preview-2026-12-05`. On Windows, run `py bin/millie-chat.py C:\models\Millie-2-Flash-Preview-2026-12-05` from the extracted package. Windows selects the CPU kernels supported by the processor. The launcher uses the Vulkan GPU selected by `--device` when available.
 
 The runtime selects weight placement from available GPU memory. Use `--gpu-budget-mib 8192` to target an 8 GiB allocation on a shared card. With limited VRAM, dense layers stay on the GPU and selected experts stream from the host into a reusable GPU cache. Longer prompts need additional KV and compute memory. The allocation target is calibrated for short contexts. For manual control, use one of these configurations:

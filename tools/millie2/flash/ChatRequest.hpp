@@ -82,6 +82,19 @@ inline Json chatRequest(const Json &body) {
                   {"conversationId",body.value("conversation_id",std::string("default"))}};
     // Without max_tokens the reply may run to the end of the context.
     if(max)request["max_tokens"]=max;
+    // Sampling fields are optional. An absent or null field keeps the runtime default (Sampler.hpp).
+    const auto sampling=[&](const char *name,int low,int high,bool integer){
+        if(!body.contains(name) || body.at(name).is_null())return;
+        const auto &value=body.at(name);
+        if(!(integer?value.is_number_integer():value.is_number()) || value<low || value>high)
+            throw std::invalid_argument(std::string(name)+" must be "+(integer?"an integer":"a number")+" from "+std::to_string(low)+" to "+std::to_string(high));
+        request[name]=value;
+    };
+    sampling("temperature",0,2,false);
+    sampling("top_k",0,1048576,true);
+    sampling("top_p",0,1,false);
+    sampling("min_p",0,1,false);
+    sampling("presence_penalty",-2,2,false);
     if(body.contains("seed")){
         const auto &seed=body.at("seed");
         if(!seed.is_number_unsigned() || seed.get<uint64_t>()>UINT32_MAX)throw std::invalid_argument("Invalid sampler seed");

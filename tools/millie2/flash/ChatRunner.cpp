@@ -1,4 +1,5 @@
 #include "Checkpoint.hpp"
+#include "Sampler.hpp"
 #include "../apple/flash/Model.hpp"
 #include <atomic>
 #include <mutex>
@@ -182,9 +183,14 @@ struct Engine {
             if(end==p.systemEnd || end==p.turnEnd)save(sequence->ctx.get(),end==p.systemEnd?cache/"system":chat,p.ids,pos);
         }
         Owner<llama_sampler,llama_sampler_free> sampler(llama_sampler_chain_init(llama_sampler_chain_default_params()),llama_sampler_free);
-        llama_sampler_chain_add(sampler.get(),llama_sampler_init_top_k(20));
-        llama_sampler_chain_add(sampler.get(),llama_sampler_init_top_p(0.95f,1));
-        llama_sampler_chain_add(sampler.get(),llama_sampler_init_dist(request.value("seed",uint32_t(LLAMA_DEFAULT_SEED))));
+        Sampling sampling;
+        sampling.temperature=request.value("temperature",sampling.temperature);
+        sampling.topK=request.value("top_k",sampling.topK);
+        sampling.topP=request.value("top_p",sampling.topP);
+        sampling.minP=request.value("min_p",sampling.minP);
+        sampling.presencePenalty=request.value("presence_penalty",sampling.presencePenalty);
+        sampling.seed=request.value("seed",sampling.seed);
+        addSampling(sampler.get(),vocab,sampling);
         int thinking=request.at("promptTemplate").at("thinkingBudgetTokens");
         Tokens close;append(close,vocab,"</think>",true);
         if(close.size()!=1)throw std::runtime_error("Invalid Flash thinking delimiter");

@@ -3,6 +3,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <sys/clonefile.h>
 #include "Model.hpp"
+#include "../../flash/Sampler.hpp"
 #include "ggml-cpu.h"
 #include <algorithm>
 #include <atomic>
@@ -745,9 +746,14 @@ struct Sequence {
             llama_sampler_chain_add(sampler.get(),llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab),1,&ban));
         }
     }
-    llama_sampler_chain_add(sampler.get(),llama_sampler_init_top_k(20));
-    llama_sampler_chain_add(sampler.get(),llama_sampler_init_top_p(0.95f,1));
-    llama_sampler_chain_add(sampler.get(),llama_sampler_init_dist(request[@"seed"]?[request[@"seed"] unsignedIntValue]:LLAMA_DEFAULT_SEED));
+    millie2::flash::Sampling sampling;
+    if(NSNumber *value=request[@"temperature"])sampling.temperature=value.floatValue;
+    if(NSNumber *value=request[@"top_k"])sampling.topK=value.intValue;
+    if(NSNumber *value=request[@"top_p"])sampling.topP=value.floatValue;
+    if(NSNumber *value=request[@"min_p"])sampling.minP=value.floatValue;
+    if(NSNumber *value=request[@"presence_penalty"])sampling.presencePenalty=value.floatValue;
+    if(NSNumber *value=request[@"seed"])sampling.seed=value.unsignedIntValue;
+    millie2::flash::addSampling(sampler.get(),vocab,sampling);
     struct DecodePhase {
         std::optional<std::string> previousRank;
         DecodePhase(){
