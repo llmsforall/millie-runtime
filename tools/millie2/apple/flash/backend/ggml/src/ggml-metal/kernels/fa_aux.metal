@@ -866,6 +866,7 @@ for(uint j=0;j<2;j++){
 typedef decltype(phone_archive_score_q8_impl<false,false>) phone_archive_score_kernel;
 template [[host_name("phone_archive_score_q8")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,false>;
 template [[host_name("phone_archive_score_q8_append")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,false,false,false,true>;
+template [[host_name("phone_archive_score_q8_append_four")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,true,false,false,true>;
 template [[host_name("phone_archive_score_q8_four")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,true>;
 template [[host_name("phone_archive_score_q8_staged")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,false,true>;
 template [[host_name("phone_archive_score_q8_words")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,false,false,true>;
