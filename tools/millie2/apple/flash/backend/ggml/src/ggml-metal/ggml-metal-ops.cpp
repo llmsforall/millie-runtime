@@ -453,26 +453,36 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 break;
             }
             if(node->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424938){
+                const bool append_live=node->op_params[8]!=0;
                 auto *q=node->src[0],*index=node->src[1],*plan=node->src[2],*live=node->src[3];
+                if (append_live) {
+                    live=plan;
+                    plan=nullptr;
+                    GGML_ASSERT(live && live->type==GGML_TYPE_F32 && live->nb[0]==sizeof(float) &&
+                            live->ne[1]==q->ne[2] && node->ne[0]==index->ne[2]+live->ne[0]);
+                }
                 GGML_ASSERT(q->type==GGML_TYPE_F32 && q->ne[0]==128 && q->ne[1]==4 && index->type==GGML_TYPE_I8);
                 const uint32_t groups=getenv("PHONE_WIDE_ARCHIVE_INDEX")?8:1;
-                const bool four=getenv("PHONE_FOUR_SELECTOR_QUERIES") && !plan && q->ne[2]%4==0;
+                const bool four=getenv("PHONE_FOUR_SELECTOR_QUERIES") && !plan && !append_live && q->ne[2]%4==0;
                 const uint32_t queries=four?4:(getenv("PHONE_Q8_PAIR_INDEX") && !plan && q->ne[2]%2==0?2:1);
                 uint32_t cfg[]={uint32_t(index->ne[2]),uint32_t(node->ne[0]),uint32_t(q->nb[2]/4),uint32_t(q->nb[1]/4),
-                               uint32_t(plan!=nullptr),uint32_t(live?live->nb[2]:0),uint32_t(live && live->type==GGML_TYPE_F32),groups,queries};
-                const bool native_round=getenv("PHONE_NATIVE_SELECTOR_ROUND") && ggml_metal_device_get_props(ctx->dev)->has_bfloat;
-                const bool staged=!plan && !four && index->ne[2]>=16384 && getenv("PHONE_STAGE_SELECTOR_KEYS");
+                               uint32_t(plan!=nullptr),uint32_t(live?live->nb[2]:0),uint32_t(live && live->type==GGML_TYPE_F32),groups,queries,
+                               uint32_t(append_live?live->nb[1]/sizeof(float):0)};
+                const bool native_round=!append_live && getenv("PHONE_NATIVE_SELECTOR_ROUND") && ggml_metal_device_get_props(ctx->dev)->has_bfloat;
+                const bool staged=!plan && !append_live && !four && index->ne[2]>=16384 && getenv("PHONE_STAGE_SELECTOR_KEYS");
                 const char *kernel=four?(native_round?"phone_archive_score_q8_bfloat_four":"phone_archive_score_q8_four"):
                     (native_round?"phone_archive_score_q8_bfloat":"phone_archive_score_q8");
                 if(staged)kernel=native_round?"phone_archive_score_q8_bfloat_staged":"phone_archive_score_q8_staged";
-                const bool words=!plan && !four && index->ne[2]>=16384 && getenv("PHONE_WORD_SELECTOR_KEYS");
+                const bool words=!plan && !append_live && !four && index->ne[2]>=16384 && getenv("PHONE_WORD_SELECTOR_KEYS");
                 if(words)kernel=native_round?"phone_archive_score_q8_bfloat_words":"phone_archive_score_q8_words";
+                if(append_live)kernel="phone_archive_score_q8_append";
                 ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,kernel));
                 if(staged){static bool seen=false;if(!seen){seen=true;puts("staged_full_selector_q8=1");}}
                 if(words){static bool seen=false;if(!seen){seen=true;puts("word_full_selector_q8=1");}}
                 if(four){static bool seen=false;if(!seen){seen=true;puts("q8_archive_score_queries_per_tile=4");}}
                 if(native_round){static bool seen=false;if(!seen){seen=true;puts("native_bfloat_index_round=1");}}
-                for(int j=0;j<4;++j)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[j]?node->src[j]:index),j);
+                ggml_tensor *inputs[]={q,index,plan?plan:index,live?live:index};
+                for(int j=0;j<4;++j)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(inputs[j]),j);
                 ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),4);
                 ggml_metal_encoder_set_bytes(ctx->enc,cfg,sizeof(cfg),5);
                 ggml_metal_encoder_dispatch_threadgroups(ctx->enc,(node->ne[0]+8*groups-1)/(8*groups),node->ne[1]/queries,1,32*groups,1,1);

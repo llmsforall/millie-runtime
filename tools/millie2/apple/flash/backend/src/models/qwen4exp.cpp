@@ -1671,9 +1671,12 @@ static int flash_archive_prefill_chunk(int64_t tokens, int width) {
 static ggml_tensor *flash_archive_scores(ggml_context *ctx,ggml_tensor *q,ggml_tensor *index,
         ggml_tensor *weights,ggml_tensor *mask,ggml_tensor *plan=nullptr,ggml_tensor *live=nullptr){
     if(index->type!=GGML_TYPE_I8)return ggml_lightning_indexer(ctx,q,index,weights,mask);
-    ggml_tensor *inputs[]={q,index,plan,live};
+    const bool appendLive=!plan && live;
+    ggml_tensor *inputs[]={q,index,appendLive?live:plan,appendLive?nullptr:live};
     auto metal=[](ggml_tensor*,int,int,void*){GGML_ABORT("packed archive index requires Metal");};
-    auto *score=ggml_custom_4d(ctx,GGML_TYPE_F32,plan?16385:index->ne[2],q->ne[2],1,1,inputs,plan?4:2,metal,1,nullptr);
+    const int64_t columns=plan?16385:index->ne[2]+(appendLive?live->ne[0]:0);
+    auto *score=ggml_custom_4d(ctx,GGML_TYPE_F32,columns,q->ne[2],1,1,inputs,plan?4:appendLive?3:2,metal,1,nullptr);
+    score->op_params[8]=appendLive;
     score->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424938;
     return score;
 }
@@ -1983,9 +1986,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
                     auto *pad=ggml_fill(ctx0,ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,liveColumns-live->ne[0],count),-INFINITY);
                     live=ggml_concat(ctx0,live,pad,0);
                 }
-                auto *archived=flash_archive_scores(ctx0,queries,index,weights,mask);
+                auto *archived=flash_archive_scores(ctx0,queries,index,weights,mask,nullptr,live);
                 ggml_set_name(archived,"flash_archive_index");
-                auto *slice=flash_top_blocks(ctx0,ggml_concat(ctx0,archived,live,0),keep,inp_kpool->ordered_history,
+                auto *slice=flash_top_blocks(ctx0,archived,keep,inp_kpool->ordered_history,
                     getenv("PHONE_HISTORY_TILED_SELECTION")!=nullptr);
                 ggml_build_forward_expand(gf,slice);
                 selected=selected ? ggml_concat(ctx0,selected,slice,1) : slice;
@@ -2360,7 +2363,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         if(inp->self_v_rot[il])result=llama_mul_mat_hadamard(ctx0,result,inp->self_v_rot[il]);
         return result;
         };
-        const int queryChunk=flash_archive_prefill_chunk(q->ne[2],16);
+        const int queryChunk=flash_archive_prefill_chunk(q->ne[2],TARGET_OS_IOS?24:16);
         if (!queryChunk)return attendArchive(q,sel,pools->tail_idxs,pools->pool_mask,false);
         ggml_tensor *result=nullptr;
         for (int64_t start=0;start<q->ne[2];start+=queryChunk) {

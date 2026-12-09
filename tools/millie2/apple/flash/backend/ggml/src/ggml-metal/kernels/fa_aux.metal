@@ -754,13 +754,23 @@ kernel void phone_pack_live_selector(device const uchar *keys,device uchar *pack
     }
 }
 
-template<bool native_bfloat,bool four_queries,bool stage_keys=false,bool shuffle_keys=false>
+template<bool native_bfloat,bool four_queries,bool stage_keys=false,bool shuffle_keys=false,bool append_live=false>
 kernel void phone_archive_score_q8_impl(device const float *q,device const uchar *keys,device const int *plan,
         device const uchar *live,device float *output,constant uint *cfg,
         uint2 group [[threadgroup_position_in_grid]],ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]){
     const uint block=(group.x*cfg[7]+sg)*8,token=group.y*cfg[8];
     if(block>=cfg[1])return;
+    if (append_live) {
+        const uint column=block+lane;
+        if (lane<8 && column>=cfg[0] && column<cfg[1]) {
+            const device float *scores=(const device float *)live;
+            for (uint i=0;i<cfg[8];++i) {
+                output[(token+i)*cfg[1]+column]=scores[(token+i)*cfg[9]+column-cfg[0]];
+            }
+        }
+        if (block>=cfg[0])return;
+    }
     const bool candidates=cfg[4]!=0;
     // Each SIMD group consumes eight consecutive 132-byte Q8 records.
     // Read those records in contiguous words before the matrix multiplies.
@@ -855,6 +865,7 @@ for(uint j=0;j<2;j++){
 }
 typedef decltype(phone_archive_score_q8_impl<false,false>) phone_archive_score_kernel;
 template [[host_name("phone_archive_score_q8")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,false>;
+template [[host_name("phone_archive_score_q8_append")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,false,false,false,true>;
 template [[host_name("phone_archive_score_q8_four")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,true>;
 template [[host_name("phone_archive_score_q8_staged")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,false,true>;
 template [[host_name("phone_archive_score_q8_words")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,false,false,true>;

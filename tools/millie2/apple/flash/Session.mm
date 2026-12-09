@@ -751,7 +751,7 @@ struct Sequence {
     if(reused)work.branch(source);
     const int liveRowsInPrefix=reused>=65536 ? millie_flash_prefix_live_rows(source.c_str(),reused) : -1;
     const bool compactArchive=_wideQ8Prefill && liveRowsInPrefix>=0 && liveRowsInPrefix<2048;
-    const int archivePrefillWidth=compactArchive ? 512 : reused>=65536 ? 256 : 64;
+    const int archivePrefillWidth=compactArchive ? (TARGET_OS_IOS?1024:512) : reused>=65536 ? 256 : 64;
     const bool wideArchive=_wideQ8Prefill && !_compactExpertBanks && ids.size()>=8192+archivePrefillWidth &&
         ids.size()-std::max(reused,size_t(8192))>=archivePrefillWidth;
     LongContextProfile profile((_bf16Prefill || wideArchive) && ids.size()>=65536,wideArchive,wideArchive && compactArchive);
