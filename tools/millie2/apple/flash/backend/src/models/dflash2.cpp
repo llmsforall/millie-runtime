@@ -2,6 +2,8 @@
 
 #include "llama-impl.h"
 
+#include <algorithm>
+
 void llama_model_dflash::load_tensors_dflash2() {
     LLAMA_LOAD_LOCALS;
 
@@ -229,10 +231,16 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens);
 
-    if (getenv("PHONE_DFLASH_SKIP_ANCHOR") && ubatch.n_seqs_unq == 1 && cur->ne[1] > 1) {
-        cur = ggml_view_2d(ctx0,cur,cur->ne[0],cur->ne[1]-1,cur->nb[1],cur->nb[1]);
+    const bool lattice_only = getenv("PHONE_DFLASH_SKIP_ANCHOR") && ubatch.n_seqs_unq == 1 &&
+        cur->ne[1] > 1 && ubatch.output &&
+        std::none_of(ubatch.output, ubatch.output + ubatch.n_tokens, [](int8_t output) { return output != 0; });
+    if (lattice_only) {
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], cur->ne[1] - 1, cur->nb[1], cur->nb[1]);
     }
     build_logits(cur);
 
     build_dflash2_selector(*this, model, inp_tokens);
+    if (lattice_only) {
+        res->t_logits = nullptr;
+    }
 }
