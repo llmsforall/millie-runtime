@@ -2,6 +2,9 @@
 #import <TargetConditionals.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <sys/clonefile.h>
+#if TARGET_OS_IOS
+#include <os/proc.h>
+#endif
 #include "Model.hpp"
 #include "../../flash/Sampler.hpp"
 #include "ggml-cpu.h"
@@ -247,9 +250,14 @@ struct WorkingDirectory {
 
 // Only one Flash model can be active. Restore the model profile when this
 // request finishes so a later short conversation can use its extra I/O slots.
-struct LongContextProfile {
+struct FlashRequestProfile {
     std::map<std::string,std::optional<std::string>> previous;
-    explicit LongContextProfile(bool active,bool wideArchive,bool compactArchive){
+    void set(const char *key,const char *value) {
+        const char *old=getenv(key);
+        previous.try_emplace(key,old?std::optional<std::string>(old):std::nullopt);
+        setenv(key,value,1);
+    }
+    explicit FlashRequestProfile(bool active,bool wideArchive,bool compactArchive){
         if(!active && !wideArchive)return;
         const char *eligible=getenv("PHONE_FLASH_RESIDENTS") ?: "64";
         const char *slots=getenv("PHONE_PHYSICAL_SLOTS");
@@ -268,12 +276,10 @@ struct LongContextProfile {
             if(!metalIO && !strcmp(key,"PHONE_INTERLEAVED_ARCHIVE_PREFILL"))continue;
             if (!strcmp(key,"PHONE_HISTORY_WINDOW") ? !compactArchive :
                     !strcmp(key,"PHONE_WIDE_ARCHIVE_PREFILL") ? !wideArchive : !active)continue;
-            const char *old=getenv(key);
-            previous[key]=old?std::optional<std::string>(old):std::nullopt;
-            setenv(key,value,1);
+            set(key,value);
         }
     }
-    ~LongContextProfile(){
+    ~FlashRequestProfile(){
         for(const auto &[key,value]:previous){
             if(value)setenv(key.c_str(),value->c_str(),1);
             else unsetenv(key.c_str());
@@ -754,7 +760,7 @@ struct Sequence {
     const int archivePrefillWidth=compactArchive ? (TARGET_OS_IOS?1024:512) : reused>=65536 ? 256 : 64;
     const bool wideArchive=_wideQ8Prefill && !_compactExpertBanks && ids.size()>=8192+archivePrefillWidth &&
         ids.size()-std::max(reused,size_t(8192))>=archivePrefillWidth;
-    LongContextProfile profile((_bf16Prefill || wideArchive) && ids.size()>=65536,wideArchive,wideArchive && compactArchive);
+    FlashRequestProfile profile((_bf16Prefill || wideArchive) && ids.size()>=65536,wideArchive,wideArchive && compactArchive);
     DFlash draft;
     const char *physicalSlots=getenv("PHONE_PHYSICAL_SLOTS");
     const int depth=std::min(_draftDepth,physicalSlots?atoi(physicalSlots)/8-1:_draftDepth);
@@ -765,6 +771,22 @@ struct Sequence {
         draftState=readDraftPrefix(source,draftKey(_draftIdentity,ids,reused));
         speculative=!draftState.empty();
     }
+#if TARGET_OS_IOS
+    // The larger banks are for short, opt-in DFlash on the high-memory tier.
+    // Keep the normal banks when the process is already close to its limit.
+    if (speculative && !_wideQ8Prefill && ids.size()+size_t(budget)<=512 &&
+            [_hyperconnectionPrecision isEqualToString:@"q8"] &&
+            physicalSlots && atoi(physicalSlots)==64 &&
+            getenv("PHONE_RESIDENT64") && !getenv("PHONE_FLASH_RESIDENTS") &&
+            getenv("PHONE_DFLASH_REPLAY_CONV") && !getenv("PHONE_FLASH_SLOT_PLAN") &&
+            NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30) &&
+            os_proc_available_memory()>=5750000000ULL) {
+        if (const char *slots=getenv("PHONE_FLASH_DFLASH_SLOT_PLAN")) {
+            profile.set("PHONE_FLASH_SLOT_PLAN",slots);
+            profile.set("PHONE_SPLIT_HOT_DOWN","1");
+        }
+    }
+#endif
     Sequence sequence;
     millie_flash_reset_router();
     auto cp=llama_context_default_params();

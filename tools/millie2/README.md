@@ -97,7 +97,9 @@ the target prefix, and a target-only cached prefix can resume with ordinary
 generation.
 
 Set `MILLIE_FLASH_DFLASH_OVERLAP=1` to overlap expert reads and computation
-in full five-position verification rounds.
+in full five-position verification rounds. On high-memory iPhones, the bundled
+Q8 profile also uses a larger expert staging plan for short requests when
+process memory permits.
 
 Streaming requests accept a numeric `thinking_budget` (also accepted inside `vllm_xargs`). Zero is the default. A positive budget enables reasoning with `reasoning_effort` set to `low` by default, or explicitly to `high` or `xhigh`. The server streams reasoning in `delta.reasoning_content` and the answer in `delta.content`.
 
