@@ -1662,6 +1662,12 @@ static ggml_tensor *flash_top_blocks(ggml_context *ctx0,ggml_tensor *all,int kee
     return pick(all);
 }
 
+// Split the long archive graph so the score and gather buffers can be reused
+// between query groups. Decode and short verification keep their existing graph.
+static int flash_archive_prefill_chunk(int64_t tokens, int width) {
+    return tokens > width && getenv("PHONE_WIDE_ARCHIVE_PREFILL") ? width : 0;
+}
+
 static ggml_tensor *flash_archive_scores(ggml_context *ctx,ggml_tensor *q,ggml_tensor *index,
         ggml_tensor *weights,ggml_tensor *mask,ggml_tensor *plan=nullptr,ggml_tensor *live=nullptr){
     if(index->type!=GGML_TYPE_I8)return ggml_lightning_indexer(ctx,q,index,weights,mask);
@@ -1958,6 +1964,35 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             inp_kpool->top_history->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424132;
             return inp_kpool->top_history;
         }
+        const int queryChunk=flash_archive_prefill_chunk(n_tokens,32);
+        if (queryChunk && index->type==GGML_TYPE_I8 && !inp_kpool->paper_rba) {
+            const int64_t liveColumns=inp_kpool->absolute_pools ?
+                inp_kpool->absolute_pools-flash_history::pools : score->ne[0];
+            GGML_ASSERT(liveColumns>0);
+            const int64_t columns=index->ne[2]+liveColumns;
+            const int keep=std::min<int64_t>(columns,hparams.indexer_top_k/kpool);
+            inp_kpool->ordered_history=getenv("PHONE_HISTORY_ORDERED_RADIX") && columns>128;
+            ggml_tensor *selected=nullptr;
+            for (int64_t start=0;start<n_tokens;start+=queryChunk) {
+                const int64_t count=std::min<int64_t>(n_tokens-start,queryChunk);
+                auto *queries=ggml_view_3d(ctx0,q,q->ne[0],q->ne[1],count,q->nb[1],q->nb[2],start*q->nb[2]);
+                auto *live=ggml_view_2d(ctx0,score,std::min(liveColumns,score->ne[0]),count,
+                    score->nb[1],start*score->nb[1]);
+                if (!ggml_is_contiguous(live))live=ggml_cont(ctx0,live);
+                if (liveColumns>live->ne[0]) {
+                    auto *pad=ggml_fill(ctx0,ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,liveColumns-live->ne[0],count),-INFINITY);
+                    live=ggml_concat(ctx0,live,pad,0);
+                }
+                auto *archived=flash_archive_scores(ctx0,queries,index,weights,mask);
+                ggml_set_name(archived,"flash_archive_index");
+                auto *slice=flash_top_blocks(ctx0,ggml_concat(ctx0,archived,live,0),keep,inp_kpool->ordered_history,
+                    getenv("PHONE_HISTORY_TILED_SELECTION")!=nullptr);
+                ggml_build_forward_expand(gf,slice);
+                selected=selected ? ggml_concat(ctx0,selected,slice,1) : slice;
+            }
+            inp_kpool->top_history=selected;
+            return selected;
+        }
         auto *old_score=flash_archive_scores(ctx0,q,index,weights,mask);
         ggml_set_name(old_score,"flash_archive_index");
         if(inp_kpool->absolute_pools){
@@ -2133,6 +2168,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     if(flash_history::pools && pools && sel==pools->top_history){
         GGML_ASSERT(q->ne[3]==1 && k->ne[3]==1 && k->nb[2]==v->nb[2]);
         auto &archive=flash_history::layers.at(il);
+        auto attendArchive=[&](ggml_tensor *q,ggml_tensor *sel,ggml_tensor *tails,ggml_tensor *visible,bool sliced){
         if(archive.gpu_kv && !archive.metal_prefix_pools && cparams.flash_attn && (!getenv("PHONE_HISTORY_GPU_DECODE_ONLY") || q->ne[2]==1)){
             // Chronological order gives the sparse attention kernel the same
             // floating-point reduction order as the in-memory masked path.
@@ -2149,7 +2185,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             }
             int cells=(4*sel->ne[0]+3+31)/32*32,features=k->ne[0]*k->ne[1];
             int packed_rows=2*cells+(cells+features-1)/features;
-            ggml_tensor *inputs[]={ids,k,v,pools->pool_idxs,pools->tail_idxs,pools->pool_mask,archive.gpu_kv};
+            ggml_tensor *inputs[]={ids,k,v,pools->pool_idxs,tails,visible,archive.gpu_kv};
             auto cpu=[](ggml_tensor *o,int ith,int nth,void*){
                 const int cells=o->op_params[8],old=o->op_params[9],b=o->nb[1],budget=o->src[0]->ne[0];
                 auto *k=o->src[1],*v=o->src[2],*members=o->src[3],*tails=o->src[4],*mask=o->src[5];
@@ -2200,7 +2236,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         }
         bool absolute=shared && pools->absolute_kv && pools->absolute_kv<=8192;
         if(absolute)cells=pools->absolute_kv;
-        ggml_tensor *sources[]={sel,k,v,pools->pool_idxs,pools->tail_idxs,pools->pool_mask};
+        ggml_tensor *sources[]={sel,k,v,pools->pool_idxs,tails,visible};
         const int64_t features=k->ne[0]*k->ne[1];
         const bool listed=shared && cparams.flash_attn && getenv("PHONE_HISTORY_ROW_LIST");
         const int max_visible=4*sel->ne[0]+3;
@@ -2226,7 +2262,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             archive.gpu_kv && archive.gpu_kv->type==GGML_TYPE_I8 && archive.metal_prefix_pools>=flash_history::pools &&
             !archive.sets && !getenv("PHONE_GROUP_ARCHIVE_PREFILL");
         const bool prefill_bank=getenv("PHONE_STABLE_ARCHIVE_PREFILL")!=nullptr;
-        const bool stable=getenv("PHONE_STABLE_ARCHIVE_BANK") && listed && (!gpu_unpack || archive.metal_prefix_pools) &&
+        const bool stable=!sliced && getenv("PHONE_STABLE_ARCHIVE_BANK") && listed && (!gpu_unpack || archive.metal_prefix_pools) &&
                           (q->ne[2]==1 || (prefill_bank && q->ne[2]==4)) &&
                           sel->ne[0]==512 && k->ne[0]==256 && v->ne[0]==256 && k->type==v->type &&
                           (k->type==GGML_TYPE_F16 || k->type==GGML_TYPE_Q8_0);
@@ -2322,6 +2358,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             result=result?ggml_concat(ctx0,result,row,1):row;
         }
         if(inp->self_v_rot[il])result=llama_mul_mat_hadamard(ctx0,result,inp->self_v_rot[il]);
+        return result;
+        };
+        const int queryChunk=flash_archive_prefill_chunk(q->ne[2],16);
+        if (!queryChunk)return attendArchive(q,sel,pools->tail_idxs,pools->pool_mask,false);
+        ggml_tensor *result=nullptr;
+        for (int64_t start=0;start<q->ne[2];start+=queryChunk) {
+            const int64_t count=std::min<int64_t>(queryChunk,q->ne[2]-start);
+            auto rows=[&](ggml_tensor *tensor){
+                return ggml_view_2d(ctx0,tensor,tensor->ne[0],count,tensor->nb[1],start*tensor->nb[1]);
+            };
+            auto *queries=ggml_view_3d(ctx0,q,q->ne[0],q->ne[1],count,q->nb[1],q->nb[2],start*q->nb[2]);
+            auto *slice=attendArchive(queries,rows(sel),rows(pools->tail_idxs),rows(pools->pool_mask),true);
+            ggml_build_forward_expand(gf,slice);
+            result=result ? ggml_concat(ctx0,result,slice,1) : slice;
+        }
         return result;
     }
     if(pools && pools->sparse_rows){
@@ -2618,7 +2669,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         !cparams.n_rs_seq && !cparams.rs_replay && head_k_dim==128 && head_v_dim==128 && conv_kernel_size==4 &&
         conv_states_all->type==GGML_TYPE_F32 && conv_kernel->type==GGML_TYPE_F32 &&
         qkv_mixed->type==GGML_TYPE_F32 && qkv_mixed->nb[0]==4 && ggml_is_contiguous(conv_kernel);
-    const bool replay_conv=((getenv("PHONE_CONV_REPLAY") && n_seq_tokens==4 && cparams.n_rs_seq>=3) ||
+    const bool replay_five=n_seq_tokens==5 && cparams.n_rs_seq>=4 &&
+        getenv("PHONE_GENERATING_RBA") && getenv("PHONE_DFLASH_REPLAY_CONV");
+    const bool replay_conv=(replay_five || (getenv("PHONE_CONV_REPLAY") && n_seq_tokens==4 && cparams.n_rs_seq>=3) ||
                             (getenv("PHONE_SCALAR_REPLAY") && n_seq_tokens==1)) && cparams.rs_replay && n_seqs==1 && head_k_dim==128 && head_v_dim==128 && conv_kernel_size==4 &&
         conv_kernel->type==GGML_TYPE_F32 && ggml_is_contiguous(conv_kernel) && conv_states_all->type==GGML_TYPE_F32 &&
         conv_states_all->ne[0]==conv_channels*(4+cparams.n_rs_seq) && qkv_mixed->type==GGML_TYPE_F32 && qkv_mixed->nb[0]==4;
@@ -2633,7 +2686,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         auto *history=build_rs(inp,conv_states_all,conv_states_all->ne[0],1);
         auto *indices=inp->rep_cols_r->ne[0]==3?inp->rep_cols_r:inp->rep_cols_p;
         GGML_ASSERT(indices && indices->type==GGML_TYPE_I32 && indices->ne[0]==3);
-        auto *cell=ggml_view_1d(ctx0,conv_states_all,(n_seq_tokens==4?7:3)*conv_channels,inp->mctx->get_head()*conv_states_all->nb[1]);
+        auto *cell=ggml_view_1d(ctx0,conv_states_all,(n_seq_tokens==1?3:3+n_seq_tokens)*conv_channels,inp->mctx->get_head()*conv_states_all->nb[1]);
         auto cpu=[](ggml_tensor *dst,int ith,int nth,void*){
             const float *hist=(const float *)dst->src[0]->data,*input=(const float *)dst->src[1]->data;
             const float *weights=(const float *)dst->src[2]->data;
@@ -2642,12 +2695,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
             const int tokens=dst->ne[1],channels=dst->ne[0],stride=dst->src[1]->nb[1]/sizeof(float);
             float eps;memcpy(&eps,dst->op_params+9,sizeof(eps));
             for(int h=ith;h<channels/128;h+=nth){
-                float norms[4]={};
+                float norms[5]={};
                 for(int j=0;j<128;++j){
-                    int c=h*128+j;float cols[7];
+                    int c=h*128+j;float cols[8];
                     for(int k=0;k<3;++k)cols[k]=hist[idx[k]*channels+c];
                     for(int k=0;k<tokens;++k)cols[k+3]=input[k*stride+c];
-                    for(int k=0;k<(tokens==4?7:3);++k)pending[k*channels+c]=cols[k+(tokens==1)];
+                    for(int k=0;k<(tokens==1?3:3+tokens);++k)pending[k*channels+c]=cols[k+(tokens==1)];
                     for(int t=0;t<tokens;++t){
                         float z=0;
                         for(int k=0;k<4;++k)z+=cols[t+k]*weights[4*c+k];

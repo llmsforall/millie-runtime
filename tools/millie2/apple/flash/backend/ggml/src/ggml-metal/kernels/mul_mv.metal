@@ -2156,6 +2156,64 @@ kernel void phone_vocab_finish_tiles(device const float *x,device const uint *pe
         }
     }
 }
+kernel void phone_dflash_collect_tiles(device const float *x,device uint *lists,constant uint &size,
+        uint2 grid[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
+    const uint group=grid.x;
+    x+=size*grid.y;
+    lists+=16*((size+8191)/8192)*grid.y;
+    threadgroup uint maxima[32];threadgroup float scores[32];
+    for(uint j=sg;j<32;j+=8){
+        uint base=(32*group+j)*256+lane;
+        float best=-INFINITY;uint id=UINT_MAX;
+        FOR_UNROLL(uint k=0;k<8;k++){
+            uint t=base+32*k;if(t<size){
+                float v=x[t];if(v>best || (v==best && t<id)){best=v;id=t;}
+            }
+        }
+        float peak=simd_max(best);uint win=simd_min(peak==best?id:UINT_MAX);
+        if(!lane){maxima[j]=win;scores[j]=peak;}
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(!sg){uint id=phone_vocab_sort_bin(scores[lane],maxima[lane],lane);if(lane<16)lists[16*group+lane]=id;}
+}
+kernel void phone_dflash_finish_tiles(device const float *x,device const uint *peak_lists,device uint *out,
+        constant uint &size,uint2 grid[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
+    x+=size*grid.y;
+    peak_lists+=16*((size+8191)/8192)*grid.y;
+    out+=16*grid.y;
+    threadgroup uint selected[16],ids[16][16];
+    uint tiles=(size+255)/256,groups=min((tiles+31)/32,32u);
+    if(!sg){
+        uint idx=0,id=lane<groups?peak_lists[16*lane]:UINT_MAX;
+        for(uint r=0;r<16;r++){
+            float score=id==UINT_MAX?-INFINITY:x[id],peak=simd_max(score);
+            uint winner=simd_min(score==peak?id:UINT_MAX);
+            if(!lane)selected[r]=winner/256;
+            if(id==winner && id!=UINT_MAX){idx++;id=idx<16?peak_lists[16*lane+idx]:UINT_MAX;}
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint list=sg;list<16;list+=8){
+        uint base=256*selected[list]+lane,live=0;float a[8];
+        FOR_UNROLL(uint j=0;j<8;j++){uint id=base+32*j;if(id<size){live|=1u<<j;a[j]=x[id];}else a[j]=-INFINITY;}
+        for(uint r=0;r<16;r++){
+            uint bestid=UINT_MAX;float best=-INFINITY;
+            FOR_UNROLL(uint j=0;j<8;j++)if((live&(1u<<j)) && (a[j]>best || (a[j]==best && base+32*j<bestid))){best=a[j];bestid=base+32*j;}
+            float peak=simd_max(best);uint win=simd_min(best==peak?bestid:UINT_MAX);
+            if(!lane)ids[list][r]=win;
+            if(bestid==win && win!=UINT_MAX)live&=~(1u<<((win-base)/32));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(!sg){
+        uint idx=0,id=lane<16?ids[lane][0]:UINT_MAX;
+        for(uint r=0;r<16;r++){
+            float best=id==UINT_MAX?-INFINITY:x[id],peak=simd_max(best);
+            uint win=simd_min(best==peak?id:UINT_MAX);if(!lane)out[r]=win;
+            if(id==win && win!=UINT_MAX){idx++;id=idx<16?ids[lane][idx]:UINT_MAX;}
+        }
+    }
+}
 typedef decltype(phone_vocab_finish_tiles<false>) phone_vocab_finish_tiles_t;
 template [[host_name("phone_vocab_finish_tiles")]] kernel phone_vocab_finish_tiles_t phone_vocab_finish_tiles<false>;
 template [[host_name("phone_vocab_finish_sparse")]] kernel phone_vocab_finish_tiles_t phone_vocab_finish_tiles<true>;
@@ -3868,19 +3926,19 @@ kernel void phone_pending_store(device const float *k,device const float *v,devi
         device const float *beta,device float *ck,device float *cv,device float *cgb,constant uint *s,
         uint i [[thread_position_in_grid]]) {
     const uint nk=s[0]*128,nv=s[1]*128;
-    if(i<4*nk){
+    if(i<s[11]*nk){
         const uint t=i/nk,rem=i%nk;
         ck[i]=k[t*s[3]+(rem/128)*s[2]+rem%128];
         return;
     }
-    i-=4*nk;
-    if(i<4*nv){
+    i-=s[11]*nk;
+    if(i<s[11]*nv){
         const uint t=i/nv,rem=i%nv;
         cv[i]=v[t*s[5]+(rem/128)*s[4]+rem%128];
         return;
     }
-    i-=4*nv;
-    if(i<4*s[1]){
+    i-=s[11]*nv;
+    if(i<s[11]*s[1]){
         const uint t=i/s[1],h=i%s[1];
         cgb[i]=g[t*s[7]+h*s[6]];
         cgb[s[10]*s[1]+i]=beta[t*s[9]+h*s[8]];
@@ -3896,7 +3954,7 @@ kernel void phone_conv_replay_rows(device const float *hist,device const float *
         float cols[T+3];
         FOR_UNROLL(int k=0;k<3;++k)cols[k]=hist[indices[k]*s[0]+c];
         FOR_UNROLL(int k=0;k<T;++k)cols[3+k]=input[k*s[1]+c];
-        FOR_UNROLL(int k=0;k<(T==1?3:7);++k)pending[k*s[0]+c]=cols[k+(T==1)];
+        FOR_UNROLL(int k=0;k<(T==1?3:3+T);++k)pending[k*s[0]+c]=cols[k+(T==1)];
         float4 taps=weights[c];
         FOR_UNROLL(int t=0;t<T;++t){
             float z=dot(float4(cols[t],cols[t+1],cols[t+2],cols[t+3]),taps);
@@ -3910,6 +3968,7 @@ kernel void phone_conv_replay_rows(device const float *hist,device const float *
 }
 typedef decltype(phone_conv_replay_rows<4>) phone_conv_replay_rows_t;
 template [[host_name("phone_conv_replay")]] kernel phone_conv_replay_rows_t phone_conv_replay_rows<4>;
+template [[host_name("phone_conv_replay_five")]] kernel decltype(phone_conv_replay_rows<5>) phone_conv_replay_rows<5>;
 template [[host_name("phone_scalar_conv_replay")]] kernel phone_conv_replay_rows_t phone_conv_replay_rows<1>;
 // Assign one channel to each thread. For normalized heads, gather each
 // native lane's four channels in the same order as the original reduction.

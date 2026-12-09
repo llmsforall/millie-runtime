@@ -134,16 +134,19 @@ static bool checkpoint_session(llama_context *ctx,const llama_token *prompt,int 
     return true;
 }
 }
-extern "C" bool millie_flash_prefix_matches_length(const char *directory,size_t count){
+extern "C" int millie_flash_prefix_live_rows(const char *directory,size_t count){
     using namespace flash_history;
     const std::string path=std::string(directory)+"/manifest";
     FILE *file=fopen(path.c_str(),"rb");
-    if(!file)return false;
+    if(!file)return -1;
     prefix_manifest meta;
     const bool valid=fread(&meta,sizeof(meta),1,file)==1 && compatible_prefix(meta) &&
-        meta.end>0 && size_t(meta.end)==count;
+        meta.end>0 && size_t(meta.end)==count && meta.pools>=0 && meta.pools<=meta.end/4;
     fclose(file);
-    return valid;
+    return valid?meta.end-4*meta.pools:-1;
+}
+extern "C" bool millie_flash_prefix_matches_length(const char *directory,size_t count){
+    return millie_flash_prefix_live_rows(directory,count)>=0;
 }
 extern "C" int millie_flash_open_prefix(llama_context *ctx,const char *directory,const llama_token *ids,int count){
     if(!directory || !*directory || count<0)throw std::runtime_error("Invalid Flash cache directory or token count");

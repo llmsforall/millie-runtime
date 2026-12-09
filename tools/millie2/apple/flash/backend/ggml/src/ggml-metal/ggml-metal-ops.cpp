@@ -1169,15 +1169,19 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 auto *k=node->src[0],*v=node->src[1],*g=node->src[2],*b=node->src[3];
                 uint32_t shape[]={uint32_t(k->ne[1]),uint32_t(v->ne[1]),
                     uint32_t(k->nb[1]/4),uint32_t(k->nb[2]/4),uint32_t(v->nb[1]/4),uint32_t(v->nb[2]/4),
-                    uint32_t(g->nb[1]/4),uint32_t(g->nb[2]/4),uint32_t(b->nb[1]/4),uint32_t(b->nb[2]/4),uint32_t(node->op_params[8])};
+                    uint32_t(g->nb[1]/4),uint32_t(g->nb[2]/4),uint32_t(b->nb[1]/4),uint32_t(b->nb[2]/4),uint32_t(node->op_params[8]),uint32_t(node->op_params[9])};
                 ggml_metal_op_concurrency_reset(ctx);
                 ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,"phone_pending_store"));
                 for(int i=0;i<7;++i)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[i]),i);
                 ggml_metal_encoder_set_bytes(ctx->enc,shape,sizeof(shape),7);
-                int n=4*(128*(shape[0]+shape[1])+shape[1]);
+                int n=shape[11]*(128*(shape[0]+shape[1])+shape[1]);
                 ggml_metal_encoder_dispatch_threadgroups(ctx->enc,(n+127)/128,1,1,128,1,1);
                 ggml_metal_op_concurrency_reset(ctx);
-                static bool seen=false;if(!seen){seen=true;printf("four_pending_store=1\n");}
+                static unsigned seen=0;
+                if (!(seen&(1u<<shape[11]))) {
+                    seen|=1u<<shape[11];
+                    printf("pending_store_rows=%u\n",shape[11]);
+                }
                 break;
             }
             if(node->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]==0x51424351){
@@ -1185,7 +1189,9 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     uint32_t dims[]={uint32_t(node->ne[0]),uint32_t(node->src[1]->nb[1]/4),uint32_t(node->op_params[8])};
                     const bool parallel=getenv("PHONE_PARALLEL_CONV") && node->ne[1]==4;
                     if(parallel){static bool once=false;if(!once){once=true;puts("parallel_conv_rows=4");}}
-                    ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,parallel?"phone_conv_parallel_four":node->ne[1]==1?"phone_scalar_conv_replay":"phone_conv_replay"));
+                    const char *kernel=node->ne[1]==5?"phone_conv_replay_five":
+                        parallel?"phone_conv_parallel_four":node->ne[1]==1?"phone_scalar_conv_replay":"phone_conv_replay";
+                    ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,kernel));
                     for(int i=0;i<5;++i)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[i]),i);
                     ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),5);
                     ggml_metal_encoder_set_bytes(ctx->enc,dims,sizeof(dims),6);
@@ -4060,17 +4066,17 @@ static int ggml_metal_op_try_fusion(ggml_metal_op_t ctx, int idx, ggml_metal_fus
 }
 
 size_t phone_mma_activation_scratch(const ggml_tensor *op) {
-    const char *setting=getenv("PHONE_MMA_ACTIVATION");
-    if (!setting) setting=getenv("PHONE_RESERVE_MMA_ACTIVATION");
-    if (!setting) return 0;
-    const auto *w=op->src[0], *x=op->src[1], *root=w->view_src?w->view_src:w;
-    const int family=strstr(root->name,"output.weight") && w->ne[1]>32000 ? 1 :
-        (strstr(root->name,"attn_qkv") || strstr(root->name,"attn_gate") || strstr(root->name,"ssm_out")) ? 2 : 4;
-    if (!(atoi(setting)&family) || w->type!=GGML_TYPE_Q4_0 || x->type!=GGML_TYPE_F32 ||
-        w->ne[2]!=1 || w->ne[3]!=1 || w->ne[0]%256 || w->ne[1]%32 || w->ne[1]<512 ||
-        x->ne[1]!=4 || x->ne[2]!=1 || x->ne[3]!=1 || x->nb[0]!=4 || x->nb[1]%8 ||
-        !ggml_is_contiguous(op)) return 0;
-    return 4*x->ne[0]*sizeof(float);
+    const auto *w = op->src[0], *x = op->src[1];
+    if (w->type != GGML_TYPE_Q4_0 || x->type != GGML_TYPE_F32 || x->ne[1] != 4 ||
+        w->ne[2] != 1 || w->ne[3] != 1 || w->ne[0] % 256 || w->ne[1] % 32 || w->ne[1] < 512 ||
+        x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != 4 || x->nb[1] % 8) return 0;
+    const char *setting = getenv("PHONE_MMA_ACTIVATION");
+    if (!setting) setting = getenv("PHONE_RESERVE_MMA_ACTIVATION");
+    if (!setting || !ggml_is_contiguous(op)) return 0;
+    const auto *root = w->view_src ? w->view_src : w;
+    const int family = strstr(root->name, "output.weight") && w->ne[1] > 32000 ? 1 :
+        (strstr(root->name, "attn_qkv") || strstr(root->name, "attn_gate") || strstr(root->name, "ssm_out")) ? 2 : 4;
+    return (atoi(setting) & family) ? 4*x->ne[0]*sizeof(float) : 0;
 }
 
 static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
@@ -4158,12 +4164,13 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
 // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
 static std::atomic<unsigned> phone_a4_calls{0};
 extern "C" unsigned phone_a4_dispatches(){return phone_a4_calls.load();}
-size_t phone_a4_scratch(const struct ggml_tensor *op){
-    const char *mode=getenv("PHONE_A4_DENSE");
-    if(!mode || op->src[0]->type!=GGML_TYPE_Q4_0 || op->src[1]->type!=GGML_TYPE_F32 ||
-       ggml_nrows(op->src[1])!=1 || !ggml_is_contiguous(op->src[1]) || op->src[0]->ne[1]%16 ||
-       op->src[0]->ne[1]<atoi(mode) || op->src[0]->ne[0]%32 || op->src[0]->ne[2]!=1 || op->src[0]->ne[3]!=1)return 0;
-    return (op->src[0]->ne[0]/32)*20;
+size_t phone_a4_scratch(const struct ggml_tensor *op) {
+    const auto *w = op->src[0], *x = op->src[1];
+    if (w->type != GGML_TYPE_Q4_0 || x->type != GGML_TYPE_F32 || ggml_nrows(x) != 1 ||
+        w->ne[1] % 16 || w->ne[0] % 32 || w->ne[2] != 1 || w->ne[3] != 1) return 0;
+    const char *mode = getenv("PHONE_A4_DENSE");
+    if (!mode || w->ne[1] < atoi(mode) || !ggml_is_contiguous(x)) return 0;
+    return (w->ne[0]/32)*20;
 }
 
 static ggml_metal_pipeline_with_params phone_kernel(ggml_metal_library_t lib,const char *name){
@@ -4307,26 +4314,30 @@ static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor *
     ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2]*op->ne[3], 1, nth, 1, 1);
 }
 
-size_t phone_interleave_scratch(const ggml_tensor *op){
-    const char *setting=getenv("PHONE_DENSE_INTERLEAVE");
-    if(!setting)return 0;
-    auto *w=op->src[0],*x=op->src[1],*orig=w->view_src?w->view_src:w;
-    const int mode=atoi(setting),family=mode/100,groups=(mode/10)%10,rows=mode%10;
-    if((groups!=1 && groups!=2 && groups!=4 && groups!=8) || (rows!=1 && rows!=2 && rows!=4) ||
-       w->type!=GGML_TYPE_Q4_0 || x->type!=GGML_TYPE_F32 || (x->ne[1]!=1 && x->ne[1]!=4) ||
-       w->ne[0]%256 || w->ne[1]%(groups*rows) || w->ne[2]!=1 || w->ne[3]!=1 || x->ne[2]!=1 || x->ne[3]!=1 ||
-       x->nb[0]!=4 || !ggml_is_contiguous(w) || !ggml_is_contiguous(op))return 0;
-    int kind=strstr(orig->name,"output.weight") && w->ne[1]>=32000?1:strstr(orig->name,"ssm_out")?2:
-             (strstr(orig->name,"attn_qkv") || strstr(orig->name,"attn_gate"))?4:8;
-    return (family&kind)?size_t(w->ne[0]/8)*9*x->ne[1]*sizeof(float):0;
+size_t phone_interleave_scratch(const ggml_tensor *op) {
+    const auto *w = op->src[0], *x = op->src[1];
+    if (w->type != GGML_TYPE_Q4_0 || x->type != GGML_TYPE_F32 || (x->ne[1] != 1 && x->ne[1] != 4) ||
+        w->ne[0] % 256 || w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 ||
+        x->nb[0] != 4) return 0;
+    const char *setting = getenv("PHONE_DENSE_INTERLEAVE");
+    if (!setting) return 0;
+    const int mode = atoi(setting), family = mode/100, groups = (mode/10)%10, rows = mode%10;
+    if ((groups != 1 && groups != 2 && groups != 4 && groups != 8) || (rows != 1 && rows != 2 && rows != 4) ||
+        w->ne[1] % (groups*rows) || !ggml_is_contiguous(w) || !ggml_is_contiguous(op)) return 0;
+    const auto *root = w->view_src ? w->view_src : w;
+    const int kind = strstr(root->name,"output.weight") && w->ne[1] >= 32000 ? 1 : strstr(root->name,"ssm_out") ? 2 :
+        (strstr(root->name,"attn_qkv") || strstr(root->name,"attn_gate")) ? 4 : 8;
+    return (family & kind) ? size_t(w->ne[0]/8)*9*x->ne[1]*sizeof(float) : 0;
 }
-size_t phone_native_scratch(const ggml_tensor *op){
-    if(!getenv("PHONE_NATIVE_HEAD") && !getenv("PHONE_INT4_GROUP_HEAD"))return 0;
-    auto *w=op->src[0],*x=op->src[1];auto *original=w->view_src?w->view_src:w;
-    if(w->type!=GGML_TYPE_Q4_0 || x->type!=GGML_TYPE_F32 || !strstr(original->name,"output.weight") ||
-       w->ne[0]!=2048 || w->ne[1]%32 || w->ne[2]!=1 || w->view_offs || x->nb[0]!=4 ||
-       x->ne[1]>8 || x->ne[2]!=1 || x->ne[3]!=1)return 0;
-    if(getenv("PHONE_INT4_GROUP_HEAD"))return (x->ne[1]==1 || x->ne[1]==4)?8*2048*2+8*64*4:0;
+size_t phone_native_scratch(const ggml_tensor *op) {
+    const auto *w = op->src[0], *x = op->src[1];
+    if (w->type != GGML_TYPE_Q4_0 || x->type != GGML_TYPE_F32 || w->ne[0] != 2048 ||
+        w->ne[1] % 32 || w->ne[2] != 1 || w->view_offs || x->nb[0] != 4 ||
+        x->ne[1] > 8 || x->ne[2] != 1 || x->ne[3] != 1) return 0;
+    const auto *root = w->view_src ? w->view_src : w;
+    if (!strstr(root->name,"output.weight")) return 0;
+    if (getenv("PHONE_INT4_GROUP_HEAD")) return (x->ne[1] == 1 || x->ne[1] == 4) ? 8*2048*2+8*64*4 : 0;
+    if (!getenv("PHONE_NATIVE_HEAD")) return 0;
     return 8*2048*2+8*w->ne[1]*4;
 }
 
@@ -4871,12 +4882,12 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
 static std::atomic<unsigned> phone_a4_experts{0}, phone_group_calls{0};
 extern "C" unsigned phone_grouped_dispatches(){return phone_group_calls.load();}
 extern "C" unsigned phone_a4_expert_dispatches(){return phone_a4_experts.load();}
-size_t phone_a4_id_scratch(const ggml_tensor *op){
-    const auto *w=op->src[0],*x=op->src[1];
-    if(!getenv("PHONE_A4_EXPERTS") || x->type!=GGML_TYPE_F32 || w->ne[0]%512 || w->ne[1]%16 ||
-       x->nb[0]!=4 || op->src[2]->ne[1]!=1 || x->ne[2]!=1 || x->ne[3]!=1)return 0;
-    if(w->type!=GGML_TYPE_IQ4_XS && w->type!=GGML_TYPE_IQ4_NL && w->type!=GGML_TYPE_Q4_K && w->type!=GGML_TYPE_Q4_0)return 0;
-    return 20*(w->ne[0]/32)*x->ne[1];
+size_t phone_a4_id_scratch(const ggml_tensor *op) {
+    const auto *w = op->src[0], *x = op->src[1];
+    if (x->type != GGML_TYPE_F32 || w->ne[0] % 512 || w->ne[1] % 16 || x->nb[0] != 4 ||
+        op->src[2]->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1) return 0;
+    if (w->type != GGML_TYPE_IQ4_XS && w->type != GGML_TYPE_IQ4_NL && w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q4_0) return 0;
+    return getenv("PHONE_A4_EXPERTS") ? 20*(w->ne[0]/32)*x->ne[1] : 0;
 }
 static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
@@ -8581,6 +8592,13 @@ static int phone_vocab_top_items(const ggml_tensor *op){
        op->src[0]->ne[0]<32000 || ggml_nrows(op->src[0])!=1 || !ggml_is_contiguous(op))return 0;
     const int items=atoi(opt);return items==4 || items==8 || items==16?items:0;
 }
+static bool phone_dflash_vocab(const ggml_tensor *op){
+    const auto *src=op->src[0];
+    return op->ne[0]==16 && src->type==GGML_TYPE_F32 && src->ne[0]>=32000 &&
+        src->ne[0]<=262144 && ggml_nrows(src)<=4 &&
+        ggml_is_contiguous(src) && ggml_is_contiguous(op) && getenv("PHONE_DFLASH_SKIP_ANCHOR");
+}
+
 static int phone_vocab_peak_mode(const ggml_tensor *op){
     if(!getenv("PHONE_VOCAB_PEAKS") || op->ne[0]!=20 || !ggml_is_contiguous(op) ||
        op->src[0]->type!=GGML_TYPE_F32 || op->src[0]->nb[0]!=4 || ggml_nrows(op->src[0])!=1 ||
@@ -8592,6 +8610,8 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
 
     const int64_t nrows = ggml_nrows(op->src[0]);
     const size_t tensor_bytes = ggml_nbytes(op);
+
+    if(phone_dflash_vocab(op))return 16*((op->src[0]->ne[0]+8191)/8192)*nrows*sizeof(uint32_t);
 
     if(int mode=phone_vocab_peak_mode(op)){
         const size_t tiles=(op->src[0]->ne[0]+255)/256;
@@ -8615,6 +8635,28 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
 
 int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    if(phone_dflash_vocab(op)){
+        auto enc=ctx->enc;
+        auto src=ggml_metal_get_buffer_id(op->src[0]);
+        auto out=ggml_metal_get_buffer_id(op),lists=out;
+        lists.offs+=ggml_nbytes(op);
+        uint32_t size=op->src[0]->ne[0],rows=ggml_nrows(op),groups=(size+8191)/8192;
+        ggml_metal_encoder_set_pipeline(enc,phone_kernel(ctx->lib,"phone_dflash_collect_tiles"));
+        ggml_metal_encoder_set_buffer(enc,src,0);
+        ggml_metal_encoder_set_buffer(enc,lists,1);
+        ggml_metal_encoder_set_bytes(enc,&size,sizeof(size),2);
+        ggml_metal_encoder_dispatch_threadgroups(enc,groups,rows,1,256,1,1);
+        ggml_metal_op_concurrency_reset(ctx);
+        ggml_metal_encoder_set_pipeline(enc,phone_kernel(ctx->lib,"phone_dflash_finish_tiles"));
+        ggml_metal_encoder_set_buffer(enc,src,0);
+        ggml_metal_encoder_set_buffer(enc,lists,1);
+        ggml_metal_encoder_set_buffer(enc,out,2);
+        ggml_metal_encoder_set_bytes(enc,&size,sizeof(size),3);
+        ggml_metal_encoder_dispatch_threadgroups(enc,1,rows,1,256,1,1);
+        ggml_metal_op_concurrency_reset(ctx);
+        return 1;
+    }
 
     if(int mode=phone_vocab_peak_mode(op)){
         auto enc=ctx->enc;auto x=ggml_metal_get_buffer_id(op->src[0]),out=ggml_metal_get_buffer_id(op);

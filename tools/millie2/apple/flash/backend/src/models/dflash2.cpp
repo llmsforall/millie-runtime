@@ -129,7 +129,9 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t rank     = hparams.dflash_selector_rank;
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
+    const int64_t projection_rows = res->t_logits->ne[1];
+    const bool omit_anchor = n_blocks == 1 && projection_rows + 1 == n_tokens;
+    GGML_ASSERT(projection_rows == n_tokens || omit_anchor);
     if (!tokens) {
         return;
     }
@@ -139,9 +141,14 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t row_used   = top_k + top_k * top_k;
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], projection_rows);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+            ggml_get_rows(ctx0, logits_rows, candidates), top_k, projection_rows);
+    if (omit_anchor) {
+        // The anchor uses the caller's token. Keep its row for selector indexing.
+        candidates = ggml_concat(ctx0,ggml_view_2d(ctx0,candidates,top_k,1,candidates->nb[1],0),candidates,1);
+        unary = ggml_concat(ctx0,ggml_view_2d(ctx0,unary,top_k,1,unary->nb[1],0),unary,1);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
@@ -222,6 +229,9 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens);
 
+    if (getenv("PHONE_DFLASH_SKIP_ANCHOR") && ubatch.n_seqs_unq == 1 && cur->ne[1] > 1) {
+        cur = ggml_view_2d(ctx0,cur,cur->ne[0],cur->ne[1]-1,cur->nb[1],cur->nb[1]);
+    }
     build_logits(cur);
 
     build_dflash2_selector(*this, model, inp_tokens);

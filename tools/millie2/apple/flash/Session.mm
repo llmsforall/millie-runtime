@@ -28,9 +28,12 @@ extern "C" void millie_flash_release_router_weights();
 extern "C" bool millie_flash_prefix_matches_length(const char *,size_t);
 extern "C" int millie_flash_open_prefix(llama_context *,const char *,const llama_token *,int);
 extern "C" bool millie_flash_save_prefix(llama_context *,const llama_token *,int);
+extern "C" int millie_flash_prefix_live_rows(const char *,size_t);
 extern "C" void phone_history_reset();
 extern "C" void phone_verify_file_mode(int);
 extern "C" void phone_history_advance(llama_context *,int);
+extern "C" void phone_flash_verify_begin(int);
+extern "C" void phone_flash_verify_commit(int,int);
 extern "C" void phone_flash_prompt_seeds(uint8_t *);
 extern "C" void phone_begin_seeded_prompt(const llama_model *,const uint8_t *,size_t,bool);
 extern "C" void ggml_metal_env_reset(void);
@@ -246,18 +249,25 @@ struct WorkingDirectory {
 // request finishes so a later short conversation can use its extra I/O slots.
 struct LongContextProfile {
     std::map<std::string,std::optional<std::string>> previous;
-    explicit LongContextProfile(bool active){
-        if(!active)return;
+    explicit LongContextProfile(bool active,bool wideArchive,bool compactArchive){
+        if(!active && !wideArchive)return;
         const char *eligible=getenv("PHONE_FLASH_RESIDENTS") ?: "64";
         const char *slots=getenv("PHONE_PHYSICAL_SLOTS");
         // Drop extra prefetch slots for streaming, preserving a smaller phone's
         // existing memory budget when its logical resident set is larger.
-        const std::string capacity=slots && atoi(slots)>0 && atoi(slots)<atoi(eligible)?slots:eligible;
+        int capacity=atoi(eligible);
+        if (slots && atoi(slots)>0)capacity=std::min(capacity,atoi(slots));
+        // Large archive batches stage only a tile of the logical expert set.
+        if (wideArchive)capacity=std::min(capacity,TARGET_OS_IOS?40:32);
+        const auto slotCount=std::to_string(capacity);
         // Interleaved archive prefill reads through Metal I/O.
         const bool metalIO=getenv("PHONE_HISTORY_METAL_IO")!=nullptr;
         for(const auto &[key,value]:std::initializer_list<std::pair<const char *,const char *>>{
-                {"PHONE_PHYSICAL_SLOTS",capacity.c_str()},{"PHONE_INTERLEAVED_ARCHIVE_PREFILL","1"},{"PHONE_RBA_TILE_ADMIT","1"}}){
+                {"PHONE_PHYSICAL_SLOTS",slotCount.c_str()},{"PHONE_INTERLEAVED_ARCHIVE_PREFILL","1"},
+                {"PHONE_RBA_TILE_ADMIT","1"},{"PHONE_WIDE_ARCHIVE_PREFILL","1"},{"PHONE_HISTORY_WINDOW","2048"}}){
             if(!metalIO && !strcmp(key,"PHONE_INTERLEAVED_ARCHIVE_PREFILL"))continue;
+            if (!strcmp(key,"PHONE_HISTORY_WINDOW") ? !compactArchive :
+                    !strcmp(key,"PHONE_WIDE_ARCHIVE_PREFILL") ? !wideArchive : !active)continue;
             const char *old=getenv(key);
             previous[key]=old?std::optional<std::string>(old):std::nullopt;
             setenv(key,value,1);
@@ -271,7 +281,61 @@ struct LongContextProfile {
     }
 };
 
+#include "DFlash.inc"
+
+constexpr size_t draftCheckpointLimit = 24U << 20;
+constexpr char draftCheckpoint[] = "dflash-prefix-v1";
+
+std::string draftFileIdentity(const char *path) {
+    struct stat file{};
+    if (stat(path,&file) || !S_ISREG(file.st_mode)) throw std::invalid_argument("Invalid DFlash head path");
+    return std::to_string(file.st_dev)+"/"+std::to_string(file.st_ino)+"/"+std::to_string(file.st_size)+"/"+
+        std::to_string(file.st_mtimespec.tv_sec)+"/"+std::to_string(file.st_mtimespec.tv_nsec)+"/"+
+        std::to_string(file.st_ctimespec.tv_sec)+"/"+std::to_string(file.st_ctimespec.tv_nsec);
+}
+
+std::string draftKey(const std::string &model, const Tokens &tokens, size_t count) {
+    const auto value=model+"/dflash/"+digest(tokens.data(),count*sizeof(llama_token));
+    return digest(value.data(),value.size());
+}
+
+std::vector<uint8_t> readDraftPrefix(const fs::path &prefix, const std::string &key) {
+    std::ifstream input(prefix/draftCheckpoint,std::ios::binary|std::ios::ate);
+    const size_t headerSize=2*key.size();
+    if (!input || input.tellg()<=std::streamoff(headerSize) ||
+        input.tellg()>std::streamoff(headerSize+draftCheckpointLimit)) return {};
+    std::vector<uint8_t> state(size_t(input.tellg())-headerSize);
+    std::string savedKey(key.size(),'\0'),checksum(key.size(),'\0');
+    input.seekg(0);
+    if (!input.read(savedKey.data(),savedKey.size()) || savedKey!=key ||
+        !input.read(checksum.data(),checksum.size()) ||
+        !input.read(reinterpret_cast<char *>(state.data()),state.size()) ||
+        digest(state.data(),state.size())!=checksum) return {};
+    return state;
+}
+
+void saveDraftPrefix(const fs::path &path, const std::string &key, DFlash &draft) {
+    const size_t bytes=llama_state_seq_get_size(draft.ctx,0);
+    if (!bytes || bytes>draftCheckpointLimit) return;
+    std::vector<uint8_t> state(bytes);
+    if (llama_state_seq_get_data(draft.ctx,state.data(),state.size(),0)!=state.size()) return;
+    const auto checksum=digest(state.data(),state.size());
+    const auto staged=path/"dflash-prefix.tmp";
+    std::ofstream output(staged,std::ios::binary|std::ios::trunc);
+    output.write(key.data(),key.size());
+    output.write(checksum.data(),checksum.size());
+    output.write(reinterpret_cast<const char *>(state.data()),state.size());
+    output.close();
+    if (!output) {
+        std::error_code ignored;
+        fs::remove(staged,ignored);
+        return;
+    }
+    fs::rename(staged,path/draftCheckpoint);
+}
+
 struct Sequence {
+    DFlash *draft=nullptr;
     llama_context *ctx=nullptr;
     llama_batch_ext *batch=nullptr;
     bool complete=false;
@@ -291,6 +355,7 @@ struct Sequence {
             llama_batch_ext_set_output_logits(batch,row,logits && i+1==count);
         }
         if(llama_process(ctx,LLAMA_PROCESS_TYPE_DECODE,batch))throw std::runtime_error("Flash inference failed");
+        if(draft)draft->inject(position,count);
         phone_history_advance(ctx,position+count);
     }
 };
@@ -299,6 +364,9 @@ struct Sequence {
 @implementation MillieFlashSession {
     TextTokens *_textTokens;
     llama_model *_model;
+    std::shared_ptr<llama_model> _draftModel;
+    std::string _draftIdentity;
+    int _draftDepth;
     fs::path _cache;
     fs::path _pendingChat;
     std::unique_ptr<WorkingDirectory> _pendingPrefix;
@@ -307,6 +375,7 @@ struct Sequence {
     std::unique_ptr<WorkingDirectory> _previousTurn;
     fs::path _previousChat;
     bool _bf16Prefill;
+    bool _wideQ8Prefill;
     bool _compactExpertBanks;
     int _liveBatchLimit;
     int _prefillThreads;
@@ -341,6 +410,8 @@ struct Sequence {
     }
     _hyperconnectionPrecision=[env[@"PHONE_FLASH_HC"] copy] ?: @"source";
     _bf16Prefill=[_hyperconnectionPrecision isEqualToString:@"bf16"];
+    const char *wide=getenv("MILLIE_FLASH_WIDE_PREFILL");
+    _wideQ8Prefill=[_hyperconnectionPrecision isEqualToString:@"q8"] && wide && strcmp(wide,"1")==0;
     _liveBatchLimit=1024;
     _prefillThreads=4;
 #if TARGET_OS_IOS
@@ -348,6 +419,7 @@ struct Sequence {
         env[@"PHONE_METAL_RESOURCE_DIR"]=profile.URLByDeletingLastPathComponent.path;
     }
     const uint64_t ram = NSProcessInfo.processInfo.physicalMemory;
+    if (_wideQ8Prefill && [env[@"PHONE_PHYSICAL_SLOTS"] intValue]>64)env[@"PHONE_PHYSICAL_SLOTS"]=@"64";
     if (_bf16Prefill && ram >= 9000000000ULL) {
         env[@"PHONE_RETAIN_WEIGHTS"]=@"1";
         env[@"PHONE_BF16_HC_PROJECT"]=@"1";
@@ -389,7 +461,7 @@ struct Sequence {
         [env removeObjectForKey:@"PHONE_HISTORY_METAL_PREFILL_ONLY"];
     }
 #endif
-    if(_bf16Prefill){
+    if(_bf16Prefill || _wideQ8Prefill){
         env[@"PHONE_PREFILL_READ"]=@"4";
         env[@"PHONE_PREFILL_REUSE_BANKS"]=@"1";
         if (!_compactExpertBanks) env[@"PHONE_PREFILL_REFRESH_BANKS"]=@"1";
@@ -398,12 +470,30 @@ struct Sequence {
         env[@"PHONE_WIDE_SIMD_FORECAST"]=@"1";
         env[@"PHONE_WIDE_VISIBLE_QSA"]=@"1";
         env[@"PHONE_WIDE_FP32_INPUT"]=@"1";
-        env[@"PHONE_BF16_HC_MIX"]=@"1";
+        if (_wideQ8Prefill)env[@"PHONE_WIDE_EXPERT_F16"]=@"1";
+        if (_bf16Prefill)env[@"PHONE_BF16_HC_MIX"]=@"1";
         env[@"PHONE_OVERLAP_SEED"]=@"1";
         env[@"PHONE_TRIM_PROMPT"]=@"1";
         env[@"PHONE_CACHE_SHORT_ARCHIVE"]=@"1";
         env[@"PHONE_HISTORY_Q8_PREFIX"]=@"1";
         env[@"PHONE_HISTORY_SELECTED_LIMIT"]=@"2048";
+    }
+    if (const char *draftPath=getenv("DF_MODEL"); draftPath && *draftPath) {
+        env[@"PHONE_DFLASH_SKIP_ANCHOR"]=@"1";
+        env[@"PHONE_DFLASH_FIVE_ROWS"]=@"1";
+        const char *overlap=getenv("MILLIE_FLASH_DFLASH_OVERLAP");
+        if (overlap && !strcmp(overlap,"1") && env[@"PHONE_DIRECT_FIRST"] &&
+                env[@"PHONE_COMPLETE_MAP"] && env[@"PHONE_FLASH_PARTIAL_PREFETCH"] &&
+                env[@"PHONE_ROUTE_GROUP_MAP"] && !env[@"PHONE_INDIRECT_GROUPS"]) {
+            env[@"PHONE_LATE_GATE_WAIT"]=@"1";
+            env[@"PHONE_LATE_GATE_FIVE_ONLY"]=@"1";
+            env[@"PHONE_SPLIT_HOT_GATE"]=@"1";
+            env[@"PHONE_COMPACT_HOT_GATE"]=@"1";
+#if TARGET_OS_IOS
+            if ([env[@"PHONE_PHYSICAL_SLOTS"] intValue]>64)env[@"PHONE_PHYSICAL_SLOTS"]=@"64";
+            env[@"PHONE_DFLASH_REPLAY_CONV"]=@"1";
+#endif
+        }
     }
     for(NSString *key in env){
         const char *name=key.UTF8String,*old=getenv(name);
@@ -415,6 +505,7 @@ struct Sequence {
     _cache=cache.fileSystemRepresentation;
     if(env[@"PHONE_FLASH_ONE_EXEMPT"])_cache/="bias1.5-one-exempt";
     if(_bf16Prefill)_cache/="bf16-wide-v1";
+    if(_wideQ8Prefill)_cache/="q8-wide-v1";
 #if !TARGET_OS_IOS
     if(env[@"PHONE_BF16_HC_PROJECT"])_cache/="bf16-project-v1";
 #endif
@@ -444,6 +535,20 @@ struct Sequence {
     params.use_extra_bufts=false;params.n_gpu_layers=99;
     params.load_mode=LLAMA_LOAD_MODE_MMAP;params.lazy_mode=LLAMA_LAZY_MODE_ON;
     _model=millie2::flash::loadTarget(first,params);
+    const char *draftPath=getenv("DF_MODEL");
+    if (draftPath && *draftPath) {
+        _draftIdentity=draftFileIdentity(draftPath);
+        _draftDepth=4;
+        if (const char *setting=getenv("MILLIE_FLASH_DFLASH_DRAFT_TOKENS")) {
+            char *end=nullptr;
+            const long depth=strtol(setting,&end,10);
+            if (end==setting || *end || depth<1 || depth>4)
+                throw std::invalid_argument("MILLIE_FLASH_DFLASH_DRAFT_TOKENS must be between 1 and 4");
+            _draftDepth=int(depth);
+        }
+        _draftModel=DFlash::load(draftPath);
+    }
+
 #if TARGET_OS_IOS
     if (_compactExpertBanks && millie_flash_file_backed_bf16(_model)) {
         setenv("PHONE_PHYSICAL_SLOTS","20",1);
@@ -463,6 +568,7 @@ struct Sequence {
 }
 - (void)dealloc {
     _pendingPrefix.reset();
+    _draftModel.reset();
     if(_model)llama_model_free(_model);
     if(_ownsModel){
         millie_flash_release_router_weights();
@@ -637,25 +743,61 @@ struct Sequence {
     WorkingDirectory &work=*workingCopy;
     if(generate && reused==ids.size())reused=0;
     if(reused)work.branch(source);
-    LongContextProfile profile(_bf16Prefill && ids.size()>=65536);
+    const int liveRowsInPrefix=reused>=65536 ? millie_flash_prefix_live_rows(source.c_str(),reused) : -1;
+    const bool compactArchive=_wideQ8Prefill && liveRowsInPrefix>=0 && liveRowsInPrefix<2048;
+    const int archivePrefillWidth=compactArchive ? 512 : reused>=65536 ? 256 : 64;
+    const bool wideArchive=_wideQ8Prefill && !_compactExpertBanks && ids.size()>=8192+archivePrefillWidth &&
+        ids.size()-std::max(reused,size_t(8192))>=archivePrefillWidth;
+    LongContextProfile profile((_bf16Prefill || wideArchive) && ids.size()>=65536,wideArchive,wideArchive && compactArchive);
+    DFlash draft;
+    const char *physicalSlots=getenv("PHONE_PHYSICAL_SLOTS");
+    const int depth=std::min(_draftDepth,physicalSlots?atoi(physicalSlots)/8-1:_draftDepth);
+    bool speculative=generate && bool(_draftModel) && depth>0 &&
+        [request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue]==0;
+    std::vector<uint8_t> draftState;
+    if (speculative && reused) {
+        draftState=readDraftPrefix(source,draftKey(_draftIdentity,ids,reused));
+        speculative=!draftState.empty();
+    }
     Sequence sequence;
     millie_flash_reset_router();
     auto cp=llama_context_default_params();
     // Size the graph for the largest batch this suffix can actually submit.
-    const size_t liveRows=reused<8192?std::min<size_t>(8192-reused,_liveBatchLimit):0;
-    const size_t archiveRows=ids.size()>65536?32:4;
+    // Reserve less live-prefill workspace when this request also needs the
+    // archive gather buffers. The cold path keeps its larger initial batches.
+    const int liveBatchLimit=wideArchive?std::min(_liveBatchLimit,512):_liveBatchLimit;
+    const size_t liveRows=reused<8192?std::min<size_t>(8192-reused,liveBatchLimit):0;
+    const size_t archiveRows=wideArchive?archivePrefillWidth:ids.size()>65536?32:4;
+    const bool widePrefill=_bf16Prefill || _wideQ8Prefill;
     const auto prefillWidth=uint32_t(std::clamp<size_t>(ids.size()-reused,5,std::max({size_t(5),liveRows,archiveRows})));
-    cp.n_ctx=8256;cp.n_batch=_bf16Prefill?prefillWidth:64;cp.n_ubatch=_bf16Prefill?prefillWidth:5;cp.n_threads=4;cp.n_threads_batch=_prefillThreads;
-    if(_compactExpertBanks){
+    cp.n_ctx=8256;cp.n_batch=widePrefill?prefillWidth:64;cp.n_ubatch=widePrefill?prefillWidth:5;cp.n_threads=4;cp.n_threads_batch=_prefillThreads;
+    if (wideArchive)cp.n_ctx=(compactArchive?2048:8192)+archivePrefillWidth+64;
+    if(_compactExpertBanks || speculative){
         // The archive takes over at 8192. A shorter bounded request needs only
         // its live tokens and one batch of padding in the KV allocation.
-        const size_t liveTokens=ids.size()+size_t(budget)+cp.n_ubatch;
+        const size_t liveTokens=ids.size()+size_t(budget)+cp.n_ubatch+(speculative?8:0);
         if(liveTokens<8192)cp.n_ctx=uint32_t((liveTokens+255)/256*256);
     }
-    cp.n_rs_seq=0;cp.n_outputs_max=1;cp.n_outputs_max_per_seq=1;
+    cp.n_rs_seq=speculative?5:0;
+    cp.n_outputs_max=cp.n_outputs_max_per_seq=speculative?5:1;
+    if (speculative) {
+        cp.n_ubatch=std::max(cp.n_ubatch,7u);
+        cp.n_batch=std::max(cp.n_batch,cp.n_ubatch);
+    }
     cp.type_k=cp.type_v=GGML_TYPE_Q8_0;cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_ENABLED;
     sequence.ctx=llama_init_from_model(_model,cp);
     if(!sequence.ctx)throw std::runtime_error("Could not open Flash sequence");
+    if (speculative) {
+        draft.open(sequence.ctx,_draftModel,ids.size(),budget);
+        if (!draftState.empty() &&
+            llama_state_seq_set_data(draft.ctx,draftState.data(),draftState.size(),0)!=draftState.size()) {
+            speculative=false;
+        }
+        if(speculative)sequence.draft=&draft;
+    }
+    const auto snapshotDraft=[&](const fs::path &path,const Tokens &tokens) {
+        if (speculative) saveDraftPrefix(path,draftKey(_draftIdentity,tokens,tokens.size()),draft);
+    };
     sequence.batch=llama_batch_ext_init(sequence.ctx);
     if(!sequence.batch)throw std::runtime_error("Could not allocate Flash input batch");
     int pos=0;
@@ -686,8 +828,9 @@ struct Sequence {
     std::unique_ptr<WorkingDirectory> inputBlock;
     while(pos<int(ids.size()) && ![self stopRequested]){
         // Bound the archived query union and leave room for the four live tail rows.
-        const int archiveWidth=_bf16Prefill?(pos<65536?4:32):4;
-        const int count=_bf16Prefill && pos<8192?std::min(_liveBatchLimit,8192-pos):archiveWidth-pos%archiveWidth;
+        const int archiveWidth=wideArchive && int(ids.size())-pos>=archivePrefillWidth ? archivePrefillWidth :
+            widePrefill && pos>=65536 ? 32 : 4;
+        const int count=widePrefill && pos<8192?std::min(liveBatchLimit,8192-pos):archiveWidth-pos%archiveWidth;
         int end=std::min(pos+count,int(ids.size()));
         auto next=captures.upper_bound(pos);
         if(next!=captures.end())end=std::min(end,next->first);
@@ -707,7 +850,9 @@ struct Sequence {
                 if(millie_flash_save_prefix(sequence.ctx,ids.data(),pos)){
                     auto snapshot=std::make_unique<WorkingDirectory>(_cache);
                     snapshot->branch(work.path);
-                    snapshot->writeTokens(Tokens(ids.begin(),ids.begin()+pos));
+                    Tokens prefix(ids.begin(),ids.begin()+pos);
+                    snapshot->writeTokens(prefix);
+                    snapshotDraft(snapshot->path,prefix);
                     inputBlock=std::move(snapshot);
                 }
             }catch(const std::exception &error){
@@ -721,6 +866,7 @@ struct Sequence {
             for(const auto &path:next->second){
                 WorkingDirectory snapshot(_cache);
                 snapshot.branch(work.path);
+                snapshotDraft(snapshot.path,prefix);
                 snapshot.publish(path,prefix);
             }
         }
@@ -782,13 +928,7 @@ struct Sequence {
     NSMutableString *replyText=retainReply ? [NSMutableString string] : nil;
     Tokens evaluatedReply;
     std::string pending;
-    while(![self stopRequested] && pos<limit && count<budget){
-        forcedClose |= thinking && thinkingTokens>=thinkingBudget;
-        auto id=thinking && forcedClose ? close[0] : llama_sampler_sample(sampler.get(),sequence.ctx,-1);
-        if(llama_vocab_is_eog(vocab,id)){
-            if(!thinking)break;
-            id=close[0];forcedClose=true;
-        }
+    const auto emitToken=[&](llama_token id) {
         const bool wasThinking=thinking;
         if(thinking){
             if(id==close[0])thinking=false;
@@ -808,9 +948,64 @@ struct Sequence {
             if(text){if(emit)emit(text);[replyText appendString:text];pending.clear();}
         }
         ++count;
-        if(pos+1>=limit || count==budget)break;
-        sequence.step(&id,pos++,1,true);
-        if (retainReply) evaluatedReply.push_back(id);
+    };
+    if (speculative) {
+        // Each target draw uses the request sampler. A matching proposal lets
+        // the next row supply the following draw with the same sampler state.
+        int rounds=0,proposed=0,accepted=0;
+        llama_token anchor=llama_sampler_sample(sampler.get(),sequence.ctx,-1);
+        if (!llama_vocab_is_eog(vocab,anchor))emitToken(anchor);
+        while (![self stopRequested] && count<budget && !llama_vocab_is_eog(vocab,anchor)) {
+            const int propose=std::min(depth,budget-count-1);
+            const Tokens proposal=draft.propose(pos,anchor,propose);
+            const int width=int(proposal.size());
+            llama_batch_ext_clear(sequence.batch);
+            for (int j=0;j<width;++j) {
+                const int row=llama_batch_ext_add_token(sequence.batch,0,proposal[j]);
+                const int at=pos+j;
+                llama_batch_ext_set_pos(sequence.batch,row,&at);
+                llama_batch_ext_set_output_logits(sequence.batch,row,true);
+            }
+            phone_flash_verify_begin(pos);
+            if (llama_process(sequence.ctx,LLAMA_PROCESS_TYPE_DECODE,sequence.batch))
+                throw std::runtime_error("DFlash verification failed");
+            int used=0;
+            for (int j=0;j<width;++j) {
+                anchor=llama_sampler_sample(sampler.get(),sequence.ctx,j);
+                ++used;
+                if (llama_vocab_is_eog(vocab,anchor))break;
+                const bool match=j+1<width && anchor==proposal[j+1];
+                accepted+=match;
+                emitToken(anchor);
+                if (!match || [self stopRequested])break;
+            }
+            phone_flash_verify_commit(used,width);
+            if (used<width && !llama_memory_seq_rm(llama_get_memory(sequence.ctx),0,pos+used,-1))
+                throw std::runtime_error("Could not roll back DFlash verification");
+            if (!llama_memory_seq_rm(llama_get_memory(draft.ctx),0,pos,-1))
+                throw std::runtime_error("Could not roll back the DFlash head");
+            if (!_cancelled)draft.inject(pos,used);
+            if (retainReply)evaluatedReply.insert(evaluatedReply.end(),proposal.begin(),proposal.begin()+used);
+            pos+=used;
+            phone_history_advance(sequence.ctx,pos);
+            ++rounds;
+            proposed+=width-1;
+        }
+        fprintf(stderr,"flash_dflash rounds=%d proposed=%d accepted=%d reused=%zu draft_reused=%d\n",
+                rounds,proposed,accepted,reused,int(!draftState.empty()));
+    } else {
+        while(![self stopRequested] && pos<limit && count<budget){
+            forcedClose |= thinking && thinkingTokens>=thinkingBudget;
+            auto id=thinking && forcedClose ? close[0] : llama_sampler_sample(sampler.get(),sequence.ctx,-1);
+            if(llama_vocab_is_eog(vocab,id)){
+                if(!thinking)break;
+                id=close[0];forcedClose=true;
+            }
+            emitToken(id);
+            if(pos+1>=limit || count==budget)break;
+            sequence.step(&id,pos++,1,true);
+            if (retainReply) evaluatedReply.push_back(id);
+        }
     }
     bool cleanSequence=true;
     if (replyText && count>0 && pending.empty() && !_cancelled) {
@@ -830,6 +1025,7 @@ struct Sequence {
                 }
                 if (!_cancelled && millie_flash_save_prefix(sequence.ctx,canonical.data(),pos)) {
                     work.writeTokens(canonical);
+                    snapshotDraft(work.path,canonical);
                     _completedChat=dest;
                     _completedTurn=std::move(workingCopy);
                 }

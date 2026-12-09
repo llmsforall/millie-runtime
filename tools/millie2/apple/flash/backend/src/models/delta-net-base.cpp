@@ -234,13 +234,15 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
 
+    const bool verify_five=n_seq_tokens==5 && n_pend>=5 &&
+        getenv("PHONE_DFLASH_FIVE_ROWS") && getenv("PHONE_GENERATING_RBA");
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
         // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
 
         // The Metal GDN kernel only reads pending rows. The fused store is a
         // dependent graph node and cannot overwrite them until GDN completes.
-        const bool direct=getenv("PHONE_PENDING_VIEW") && getenv("PHONE_PENDING_STORE") &&
-            n_seqs==1 && n_seq_tokens==4 && inp->rs_in_place && mctx_cur->get_rs_z()<0 && mctx_cur->get_n_rs()==1 &&
+        const bool direct=(verify_five || (n_seq_tokens==4 && getenv("PHONE_PENDING_VIEW") && getenv("PHONE_PENDING_STORE"))) &&
+            n_seqs==1 && inp->rs_in_place && mctx_cur->get_rs_z()<0 && mctx_cur->get_n_rs()==1 &&
             S_k==128 && S_v==128 && g0==1 && b->ne[0]==1 && b->ne[1]==H_v && g->ne[1]==H_v &&
             k->type==GGML_TYPE_F32 && v->type==GGML_TYPE_F32 && g->type==GGML_TYPE_F32 && b->type==GGML_TYPE_F32 &&
             k->nb[0]==4 && v->nb[0]==4 && n_pend>=4 && ggml_is_contiguous(ck) && ggml_is_contiguous(cv) &&
@@ -301,12 +303,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
 
-    const bool store_four=getenv("PHONE_PENDING_STORE") && n_seqs==1 && n_seq_tokens==4 && n_pend>=4 &&
+    const bool store_pending=(verify_five || (n_seq_tokens==4 && getenv("PHONE_PENDING_STORE"))) &&
+        n_seqs==1 && n_pend>=n_seq_tokens &&
         S_k==128 && S_v==128 && g0==1 && b->ne[0]==1 && b->ne[1]==H_v && g->ne[1]==H_v &&
         k->type==GGML_TYPE_F32 && v->type==GGML_TYPE_F32 && g->type==GGML_TYPE_F32 && b->type==GGML_TYPE_F32 &&
         k->nb[0]==4 && v->nb[0]==4 && ggml_is_contiguous(ck) && ggml_is_contiguous(cv) && ggml_is_contiguous(cgb) &&
         ck->type==GGML_TYPE_F32 && cv->type==GGML_TYPE_F32 && cgb->type==GGML_TYPE_F32;
-    if(store_four){
+    if(store_pending){
         auto slice=[&](ggml_tensor *cache){
             return ggml_view_1d(ctx0,cache,cache->nb[3]/sizeof(float),kv_head*cache->nb[3]);
         };
@@ -317,7 +320,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
                 float *to=(float *)dst->src[part<2?4+part:6]->data;
                 if(part==3)to+=np*src->ne[1];
                 const size_t len=src->ne[0]*sizeof(float);
-                for(int t=0;t<4;++t)for(int h=ith;h<src->ne[1];h+=nth){
+                for(int t=0;t<dst->op_params[9];++t)for(int h=ith;h<src->ne[1];h+=nth){
                     const char *from=(const char *)src->data+t*src->nb[2]+h*src->nb[1];
                     memcpy(to+(t*src->ne[1]+h)*src->ne[0],from,len);
                 }
@@ -329,6 +332,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         ggml_tensor *inputs[]={k,v,g,b,slice(ck),slice(cv),slice(cgb),result};
         auto *copy=ggml_custom_4d(ctx0,GGML_TYPE_F32,1,1,1,1,inputs,8,cpu,1,nullptr);
         copy->op_params[8]=n_pend;
+        copy->op_params[9]=int(n_seq_tokens);
         copy->op_params[GGML_MAX_OP_PARAMS/4-1]=0x46505334;
         ggml_build_forward_expand(gf,copy);
     }else store_inputs();

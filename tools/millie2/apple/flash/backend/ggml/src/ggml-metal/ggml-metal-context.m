@@ -1057,11 +1057,11 @@ static void phone_init_routing(ggml_metal_t ctx,id<MTLDevice> device){
                         source=[source stringByReplacingOccurrencesOfString:@"packed=0,n=0;" withString:@"packed=0,n=0;bool owner=true;"];
                         source=[source stringByReplacingOccurrencesOfString:@"map[pos]=uint2(0);return;" withString:@"owner=false;break;"];
                         source=[source stringByReplacingOccurrencesOfString:@"map[pos]=uint2(id|(n<<8),packed);}}" withString:
-                            @"map[pos]=owner?uint2(id|(n<<8),packed):uint2(0);kind[pos]=(rows==4 && owner)?1u+uint(m[256*rows+id]!=0):0u;}"
+                            @"map[pos]=owner?uint2(id|(n<<8),packed):uint2(0);kind[pos]=((rows==4 || rows==5) && owner)?1u+uint(m[256*rows+id]!=0):0u;}"
                              "threadgroup_barrier(mem_flags::mem_threadgroup|mem_flags::mem_device);"
-                             "uint ix=t*32+lane;if(rows==4 && ix<32 && kind[ix]){uint k=kind[ix],prefix=0;for(uint j=0;j<ix;j++)prefix+=uint(kind[j]==k);"
+                             "uint ix=t*32+lane;if((rows==4 || rows==5) && ix<8*rows && kind[ix]){uint k=kind[ix],prefix=0;for(uint j=0;j<ix;j++)prefix+=uint(kind[j]==k);"
                              "((device uint2 *)(o+(k==1?64:80)*rows))[prefix]=((device uint2 *)(o+16*rows))[ix];}"
-                             "if(rows==4 && ix<20){uint k=1+ix/10,count=0;for(uint j=0;j<32;j++)count+=uint(kind[j]==k);"
+                             "if((rows==4 || rows==5) && ix<20){uint k=1+ix/10,count=0;for(uint j=0;j<8*rows;j++)count+=uint(kind[j]==k);"
                              "((device uint4 *)(o+(k==1?96:112)*rows))[ix%10]=uint4(1u<<(ix%10),count,1,0);}}"];
                     }else{
                     source=[source stringByReplacingOccurrencesOfString:@"map[pos]=uint2(0);return;"
@@ -1470,12 +1470,15 @@ static enum ggml_status phone_pipeline_graph(ggml_metal_t ctx,struct ggml_cgraph
         if(getenv("PHONE_LATE_GATE_WAIT")){
             GGML_ASSERT((getenv("PHONE_FULL_BANK") || getenv("PHONE_FLASH_PARTIAL_PREFETCH")) && getenv("PHONE_DIRECT_FIRST") && getenv("PHONE_COMPLETE_MAP"));
             int layer=-1,active=0;
+            const bool five_only=getenv("PHONE_LATE_GATE_FIVE_ONLY")!=NULL;
+            const bool partial_prefetch=getenv("PHONE_FLASH_PARTIAL_PREFETCH")!=NULL;
             for(int i=0;i<gf->n_nodes;++i){
                 struct ggml_tensor *d=gf->nodes[i];
                 if(phone_router_node(d)){
                     struct phone_stream_bridge *b=NULL;
                     memcpy(&b,(char *)d->op_params+32,sizeof(b));
-                    layer=(d->src[0]->ne[1]==4 || (d->src[0]->ne[1]==5 && getenv("PHONE_FLASH_PARTIAL_PREFETCH")))?b->layer:-1;
+                    const int rows=d->src[0]->ne[1];
+                    layer=((rows==4 && !five_only) || (rows==5 && partial_prefetch))?b->layer:-1;
                 }else if(layer>0 && (split_layers&(UINT64_C(1)<<layer)) && ((d->op==GGML_OP_CUSTOM && d->op_params[GGML_MAX_OP_PARAMS/4-1]==0x51424744) ||
                                      d->op==GGML_OP_MUL_MAT_ID)){
                     gate_at[i]=layer;ctx->late_gate_layer[layer]=true;
@@ -2070,10 +2073,13 @@ static enum ggml_status phone_pipeline_graph(ggml_metal_t ctx,struct ggml_cgraph
         if(folded && service_status==GGML_STATUS_SUCCESS && cmd.status==MTLCommandBufferStatusCompleted){
             ctx->copied_logits=folded;ctx->copied_host=phone_requested_output;ctx->copied_bytes=phone_requested_bytes;
         }
-        if(getenv("PHONE_SHARED_LOGITS") && service_status==GGML_STATUS_SUCCESS && cmd.status==MTLCommandBufferStatusCompleted){
+        const bool shared_logits=getenv("PHONE_SHARED_LOGITS")!=NULL;
+        const bool shared_verify_logits=getenv("PHONE_DFLASH_SKIP_ANCHOR")!=NULL;
+        if((shared_logits || shared_verify_logits) && service_status==GGML_STATUS_SUCCESS && cmd.status==MTLCommandBufferStatusCompleted){
             for(int i=gf->n_nodes-1;i>=0;--i){
                 const struct ggml_tensor *node=gf->nodes[i];
-                if(node->type==GGML_TYPE_F32 && node->ne[0]>=32000 && (node->ne[1]==1 || node->ne[1]==4) &&
+                if(node->type==GGML_TYPE_F32 && node->ne[0]>=32000 &&
+                   ((shared_logits && (node->ne[1]==1 || node->ne[1]==4)) || (shared_verify_logits && node->ne[1]==5)) &&
                    ggml_is_contiguous(node) && !strcmp(node->name,"result_output")){
                     ctx->completed_logits=node;break;
                 }

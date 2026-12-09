@@ -3022,6 +3022,11 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
+    if (model.arch == LLM_ARCH_QWEN4EXP && getenv("PHONE_WIDE_ARCHIVE_PREFILL")) {
+        // Each sparse attention layer has a score and gather graph per query slice.
+        res += 32u*((cparams.n_ubatch+15)/16)*10u;
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;

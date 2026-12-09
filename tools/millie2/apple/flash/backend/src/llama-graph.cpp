@@ -5511,7 +5511,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
 
     // after the NVFP4 default, so that the policy can request a higher precision
     prec_policy.apply(res, w);
-    if(ids->ne[1]>8 && getenv("PHONE_WIDE_FP32_INPUT"))ggml_prec_set_src(res,GGML_PREC_F32,1);
+    if(ids->ne[1]>8 && getenv("PHONE_WIDE_FP32_INPUT")){
+        const bool half=ids->ne[1]>=128 && w->type==GGML_TYPE_Q4_0 && getenv("PHONE_WIDE_EXPERT_F16");
+        ggml_prec_set_src(res,half?GGML_PREC_F16:GGML_PREC_F32,1);
+    }
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
