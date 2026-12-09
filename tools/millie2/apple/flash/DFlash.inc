@@ -3,7 +3,8 @@ struct DFlash {
     llama_batch_ext *batch=nullptr;
     int mask=0;
     int vocabSize=0;
-    static constexpr int batchWidth=128;
+    static constexpr int maxBatchWidth=128;
+    int batchWidth=maxBatchWidth;
     static constexpr int candidateCount=16;
     static constexpr int latticeWidth=2048;
 
@@ -29,11 +30,13 @@ struct DFlash {
         return model;
     }
 
-    void open(llama_context *target,const std::shared_ptr<llama_model> &model,size_t prompt,int budget) {
+    void open(llama_context *target,const std::shared_ptr<llama_model> &model,size_t prompt,int budget,int targetBatchWidth) {
         auto params=llama_context_default_params();
         params.ctx_other=target;
         params.swa_full=false;
         params.n_ctx=uint32_t(std::max<size_t>(512,(prompt+size_t(budget)+255)/256*256));
+        // Reserve up to one target batch or the anchor and four proposals.
+        batchWidth=std::clamp(targetBatchWidth, 5, maxBatchWidth);
         params.n_batch=params.n_ubatch=batchWidth;
         params.n_threads=params.n_threads_batch=4;
         params.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_ENABLED;

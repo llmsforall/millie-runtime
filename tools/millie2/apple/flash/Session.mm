@@ -794,7 +794,7 @@ struct Sequence {
     sequence.ctx=llama_init_from_model(_model,cp);
     if(!sequence.ctx)throw std::runtime_error("Could not open Flash sequence");
     if (speculative) {
-        draft.open(sequence.ctx,_draftModel,ids.size(),budget);
+        draft.open(sequence.ctx,_draftModel,ids.size(),budget,cp.n_ubatch);
         if (!draftState.empty() &&
             llama_state_seq_set_data(draft.ctx,draftState.data(),draftState.size(),0)!=draftState.size()) {
             speculative=false;
