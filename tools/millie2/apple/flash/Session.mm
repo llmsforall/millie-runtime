@@ -6,6 +6,7 @@
 #include <os/proc.h>
 #endif
 #include "Model.hpp"
+#include "backend/src/models/flash-residency.h"
 #include "../../flash/Sampler.hpp"
 #include "ggml-cpu.h"
 #include <algorithm>
@@ -542,6 +543,8 @@ struct Sequence {
         saveEnvironment(name);
         setenv(name,[env[key] UTF8String],1);
     }
+    // Report an invalid profile before loading weights or opening a prefix.
+    flash_preview::resident_count(64);
     ggml_metal_env_reset();
     fs::path first(path.fileSystemRepresentation);
     _cache=cache.fileSystemRepresentation;
