@@ -7,8 +7,10 @@ namespace flash_preview {
 inline int resident_count(int fallback) {
     const char *value = std::getenv("PHONE_FLASH_RESIDENTS");
     if (!value) return fallback;
-    if (std::strcmp(value, "24") == 0) return 24;
-    if (std::strcmp(value, "48") == 0) return 48;
-    return fallback;
+    // Any whole number of eligible experts from 8 (one token's winners) to 64.
+    char *end = nullptr;
+    const long count = std::strtol(value, &end, 10);
+    if (end == value || *end || count < 8 || count > 64) return fallback;
+    return int(count);
 }
 }

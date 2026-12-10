@@ -1,5 +1,6 @@
 #pragma once
 #include "flash-residency.h"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #ifdef _WIN32
@@ -15,6 +16,8 @@ namespace flash_preview {
 struct state {
     double residency_bias=0.5;
     bool exempt_one=false;
+    // Nonresident candidates that share the resident bonus (0, 1 or more).
+    int exempt_count=0;
     std::array<int,256> age{};
     int position=0;
     bool order_valid=false;
@@ -50,6 +53,11 @@ static std::array<state,40> load_layers() {
         for (auto &layer:result) {
             layer.residency_bias=bias;
             layer.exempt_one=std::getenv("PHONE_FLASH_ONE_EXEMPT")!=nullptr;
+            layer.exempt_count=layer.exempt_one;
+            if(const char *count=std::getenv("PHONE_FLASH_EXEMPTS")){
+                layer.exempt_count=std::clamp(std::atoi(count),0,8);
+                layer.exempt_one=layer.exempt_count>0;
+            }
             layer.age.fill(-1000000000);
             for (int j=0;j<64;++j) {
                 int id=std::fgetc(file);
@@ -165,14 +173,29 @@ static std::array<int,8> threshold_top8(const state &layer,const float *predicti
     std::array<int,8> result;std::copy_n(pool.begin(),8,result.begin());return result;
 }
 #endif
-static int exempt_expert(const state &layer,const float *prediction,int cutoff) {
-    int best=-1;
-    if(layer.exempt_one) {
-        for(int e=0;e<256;++e) {
-            if(layer.age[e]<cutoff && (best<0 || prediction[e]>prediction[best]))best=e;
-        }
+// The strongest nonresident candidates by forecast score, best first. Each
+// receives the resident bonus but must still win selection.
+struct exemptions {
+    std::array<int,8> ids{};
+    int count=0;
+    bool contains(int e) const {
+        for(int i=0;i<count;++i)if(ids[i]==e)return true;
+        return false;
     }
-    return best;
+};
+static exemptions exempt_experts(const state &layer,const float *prediction,int cutoff) {
+    exemptions result;
+    const int wanted=layer.exempt_one?std::max(1,layer.exempt_count):0;
+    if(!wanted)return result;
+    for(int e=0;e<256;++e) {
+        if(layer.age[e]>=cutoff)continue;
+        int at=result.count;
+        if(at==wanted && !(prediction[e]>prediction[result.ids[at-1]]))continue;
+        if(at<wanted)++result.count;else at=wanted-1;
+        while(at>0 && prediction[e]>prediction[result.ids[at-1]]){result.ids[at]=result.ids[at-1];--at;}
+        result.ids[at]=e;
+    }
+    return result;
 }
 static int advance(state &layer,const float *prediction) {
         const int residents=resident_count(64);
@@ -185,7 +208,7 @@ static int advance(state &layer,const float *prediction) {
                 layer.order_valid=true;
             }
             const int cutoff=layer.age[layer.recent[residents-1]];
-            const int exempt=exempt_expert(layer,prediction,cutoff);
+            const auto exempt=exempt_experts(layer,prediction,cutoff);
             std::array<int,8> winners{};
 #if defined(__aarch64__)
             if(!layer.exempt_one && layer.residency_bias==0.5 && getenv("PHONE_BOUNDED_TOP8")){
@@ -201,7 +224,7 @@ static int advance(state &layer,const float *prediction) {
 #endif
             {
             std::array<double,256> biased;
-            for(int e=0;e<256;++e)biased[e]=double(prediction[e])+((layer.age[e]>=cutoff || e==exempt)?layer.residency_bias:0.0);
+            for(int e=0;e<256;++e)biased[e]=double(prediction[e])+((layer.age[e]>=cutoff || exempt.contains(e))?layer.residency_bias:0.0);
             auto better=[&](int a,int b) {
                 if(biased[a]!=biased[b])return biased[a]>biased[b];
                 bool ra=layer.age[a]>=cutoff,rb=layer.age[b]>=cutoff;
@@ -237,10 +260,10 @@ static int advance(state &layer,const float *prediction) {
         auto by_age=[&](int l,int r){return layer.age[l]>layer.age[r];};
         std::nth_element(order.begin(),order.begin()+residents-1,order.end(),by_age);
         int cutoff=layer.age[order[residents-1]];
-        const int exempt=exempt_expert(layer,prediction,cutoff);
+        const auto exempt=exempt_experts(layer,prediction,cutoff);
         auto biased=[&](int l,int r){
             bool hl=layer.age[l]>=cutoff,hr=layer.age[r]>=cutoff;
-            double sl=double(prediction[l])+layer.residency_bias*(hl || l==exempt),sr=double(prediction[r])+layer.residency_bias*(hr || r==exempt);
+            double sl=double(prediction[l])+layer.residency_bias*(hl || exempt.contains(l)),sr=double(prediction[r])+layer.residency_bias*(hr || exempt.contains(r));
             return sl!=sr?sl>sr:hl!=hr?hl:l<r;
         };
         std::partial_sort(order.begin(),order.begin()+8,order.end(),biased);
