@@ -1,5 +1,20 @@
 #include "llama-context.h"
 
+static uint64_t phone_graph_build_us = 0, phone_graph_inputs_us = 0, phone_graph_reused = 0;
+static uint64_t phone_decode_total_us = 0, phone_decode_pre_us = 0, phone_ubatch_us = 0, phone_sched_us = 0;
+extern "C" void phone_graph_times(uint64_t *build, uint64_t *inputs, uint64_t *reused) {
+    *build = phone_graph_build_us; *inputs = phone_graph_inputs_us; *reused = phone_graph_reused;
+}
+extern "C" void phone_decode_times(uint64_t *total, uint64_t *pre, uint64_t *ubatch) {
+    *total = phone_decode_total_us; *pre = phone_sched_us; *ubatch = phone_ubatch_us;
+}
+namespace {
+struct phone_decode_scope {
+    int64_t start = ggml_time_us();
+    ~phone_decode_scope() { phone_decode_total_us += ggml_time_us() - start; }
+};
+}
+
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
@@ -1890,10 +1905,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+    const int64_t phone_t0 = ggml_time_us();
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        phone_graph_reused++;
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
@@ -1921,6 +1938,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         gf_res_prev_active = res;
     }
+    const int64_t phone_t1 = ggml_time_us();
+    phone_graph_build_us += phone_t1 - phone_t0;
 
     // set the input data for the input tensors
     {
@@ -1932,6 +1951,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    phone_graph_inputs_us += ggml_time_us() - phone_t1;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -2218,6 +2238,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    phone_decode_scope phone_scope;
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2466,7 +2487,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                    size_t(n_outputs_prev+n_outputs)*n_vocab<=logits.size};
         if(readback.active)phone_bind_readback(logits.data+n_outputs_prev*n_vocab,size_t(n_outputs)*n_vocab*sizeof(float));
 #endif
+        const int64_t phone_u0 = ggml_time_us();
+        phone_decode_pre_us += phone_u0 - phone_scope.start;
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        phone_ubatch_us += ggml_time_us() - phone_u0;
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3248,7 +3272,17 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    const int64_t phone_c0 = ggml_time_us();
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    phone_sched_us += ggml_time_us() - phone_c0;
+    {
+        static int last_splits = -1;
+        const int splits = ggml_backend_sched_get_n_splits(sched.get());
+        if (splits != last_splits && getenv("PHONE_SPLIT_TRACE")) {
+            last_splits = splits;
+            printf("sched_splits=%d copies=%d nodes=%d\n", splits, ggml_backend_sched_get_n_copies(sched.get()), ggml_graph_n_nodes(gf));
+        }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }

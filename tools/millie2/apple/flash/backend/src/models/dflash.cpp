@@ -558,6 +558,14 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
+    // PHONE_DRAFT_VOCAB=N: DFlash2 proposals only from token ids below N (BPE ids follow merge rank,
+    // so low ids are the frequent ones). The head reads N rows instead of the whole vocabulary.
+    if (const char * sub = getenv("PHONE_DRAFT_VOCAB"); sub && model.dflash_selector_hidden && !model.d2t &&
+            atoi(sub) > 0 && atoi(sub) < output->ne[1]) {
+        output = ggml_view_2d(ctx0, output, output->ne[0], atoi(sub), output->nb[1], 0);
+        static bool seen = false;
+        if (!seen) { seen = true; printf("draft_vocab_rows=%d\n", atoi(sub)); }
+    }
     cur = build_lora_mm(output, cur);
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary

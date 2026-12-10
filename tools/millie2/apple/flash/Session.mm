@@ -40,6 +40,14 @@ extern "C" void phone_flash_verify_commit(int,int);
 extern "C" void phone_flash_prompt_seeds(uint8_t *);
 extern "C" void phone_begin_seeded_prompt(const llama_model *,const uint8_t *,size_t,bool);
 extern "C" void ggml_metal_env_reset(void);
+extern "C" uint64_t phone_pread_bytes();
+extern "C" void phone_routing_cost(uint64_t *,uint64_t *,uint64_t *);
+extern "C" void phone_pipeline_times(uint64_t *,uint64_t *,uint64_t *);
+extern "C" void phone_fill_reset();
+extern "C" void phone_graph_times(uint64_t *,uint64_t *,uint64_t *);
+extern "C" void phone_decode_times(uint64_t *,uint64_t *,uint64_t *);
+extern "C" void phone_dispatch_counts(unsigned long long *,unsigned long long *);
+extern "C" void phone_fill_dump();
 
 namespace {
 namespace fs = std::filesystem;
@@ -408,6 +416,10 @@ struct Sequence {
     NSDictionary *settings=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
     if(!settings)throw std::runtime_error("Missing Flash Metal profile");
     NSMutableDictionary *env=[settings mutableCopy];
+    // Benchmark and tuning hosts can replace the device-tier defaults below.
+    // An NSNull value removes the key.
+    NSDictionary *profileOverrides=[env[@"MILLIE_OVERRIDES"] isKindOfClass:NSDictionary.class]?env[@"MILLIE_OVERRIDES"]:nil;
+    [env removeObjectForKey:@"MILLIE_OVERRIDES"];
     env[@"PHONE_FLASH_ROUTER"]=[[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"flash-router.bin"];
     if(precision){
         if(![precision isEqualToString:@"bf16"] && ![precision isEqualToString:@"q8"])
@@ -506,6 +518,14 @@ struct Sequence {
             env[@"PHONE_DFLASH_REPLAY_CONV"]=@"1";
 #endif
         }
+    }
+    for(NSString *key in profileOverrides){
+        // null and false remove a switch: most PHONE_* switches only test whether the variable exists.
+        id value=profileOverrides[key];
+        const bool off=[value isKindOfClass:NSNull.class] ||
+            ([value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value)==CFBooleanGetTypeID() && ![value boolValue]);
+        if(off)[env removeObjectForKey:key];
+        else env[key]=[NSString stringWithFormat:@"%@",profileOverrides[key]];
     }
     for(NSString *key in env){
         const char *name=key.UTF8String,*old=getenv(name);
@@ -699,6 +719,14 @@ struct Sequence {
         throw std::runtime_error("Requested output exceeds the available Flash context or is invalid");
     const int budget=generate?(requested?requested.intValue:limit-int(ids.size())):0;
     const auto start=std::chrono::steady_clock::now();
+    const uint64_t readStart=phone_pread_bytes();
+    using Clock=std::chrono::steady_clock;
+    const auto since=[](Clock::time_point from,Clock::time_point to){return std::chrono::duration<double,std::milli>(to-from).count();};
+    // Replay a recorded trajectory as target verification blocks (benchmarking).
+    Tokens trajectory;
+    for(NSNumber *id in request[@"verifyTrajectory"])trajectory.push_back(id.intValue);
+    const int verifyWidth=[request[@"verifyWidth"] intValue];
+    const bool verifying=generate && !trajectory.empty() && verifyWidth>=1 && verifyWidth<=5;
     NSString *chat=request[@"conversationId"];
     // Each distinct system prompt and tool list keeps its own prefix, so
     // conversations with different instructions do not evict each other.
@@ -800,15 +828,15 @@ struct Sequence {
     const auto prefillWidth=uint32_t(std::clamp<size_t>(ids.size()-reused,5,std::max({size_t(5),liveRows,archiveRows})));
     cp.n_ctx=8256;cp.n_batch=widePrefill?prefillWidth:64;cp.n_ubatch=widePrefill?prefillWidth:5;cp.n_threads=4;cp.n_threads_batch=_prefillThreads;
     if (wideArchive)cp.n_ctx=(compactArchive?2048:8192)+archivePrefillWidth+64;
-    if(_compactExpertBanks || speculative){
+    if(_compactExpertBanks || speculative || verifying){
         // The archive takes over at 8192. A shorter bounded request needs only
         // its live tokens and one batch of padding in the KV allocation.
-        const size_t liveTokens=ids.size()+size_t(budget)+cp.n_ubatch+(speculative?8:0);
+        const size_t liveTokens=ids.size()+std::max(size_t(budget),trajectory.size())+cp.n_ubatch+(speculative || verifying?8:0);
         if(liveTokens<8192)cp.n_ctx=uint32_t((liveTokens+255)/256*256);
     }
-    cp.n_rs_seq=speculative?5:0;
-    cp.n_outputs_max=cp.n_outputs_max_per_seq=speculative?5:1;
-    if (speculative) {
+    cp.n_rs_seq=speculative || verifying?5:0;
+    cp.n_outputs_max=cp.n_outputs_max_per_seq=speculative || verifying?5:1;
+    if (speculative || verifying) {
         cp.n_ubatch=std::max(cp.n_ubatch,7u);
         cp.n_batch=std::max(cp.n_batch,cp.n_ubatch);
     }
@@ -847,7 +875,8 @@ struct Sequence {
         if(length>size_t(pos) && length<ids.size() && length!=saved)
             captures[int(length)].push_back(path);
     };
-    if(generate){
+    // Benchmarks measure the whole prompt without writing prefix checkpoints.
+    if(generate && ![request[@"benchNoCapture"] boolValue]){
         if(systemTokens.size()<=ids.size() && std::equal(systemTokens.begin(),systemTokens.end(),ids.begin()))
             capture(systemTokens.size(),systemPath,systemMatch);
         if([request[@"cacheTurn"] boolValue] && chat.length)capture(turnEnd,dest,chatMatch);
@@ -901,6 +930,12 @@ struct Sequence {
     }
     llama_synchronize(sequence.ctx);
     if(_cancelled)return @{@"completed":@NO,@"estimatedTokens":@0};
+    const auto prefillDone=Clock::now();
+    const uint64_t prefillRead=phone_pread_bytes()-readStart;
+    uint64_t waitStart=0,routeStart=0,trafficStart=0;
+    phone_routing_cost(&waitStart,&routeStart,&trafficStart);
+    uint64_t encodeStart=0,gpuStart=0,execStart=0;
+    phone_pipeline_times(&encodeStart,&gpuStart,&execStart);
     auto millis=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     if(!generate){
         if(pos!=int(reused) && !millie_flash_save_prefix(sequence.ctx,ids.data(),pos))throw std::runtime_error("Could not save Flash prefix");
@@ -941,6 +976,90 @@ struct Sequence {
             else unsetenv("PHONE_FLASH_ACTIVE_RANK");
         }
     } decodePhase;
+    if (verifying) {
+        // Each block is evaluated and fully committed, so the next block sees
+        // the same KV, recurrent state and expert residency as real decoding.
+        std::vector<double> blockMillis;
+        const uint64_t before=phone_pread_bytes();
+        uint64_t w0=0,r0=0,t0bytes=0;phone_routing_cost(&w0,&r0,&t0bytes);
+        const int width=verifyWidth;
+        size_t at=0;
+        double total=0;
+        // Teacher-forced quality: -log p(next trajectory token) under this
+        // routing configuration, scored outside the timed region.
+        const int vocabSize=llama_vocab_n_tokens(vocab);
+        double nll=0;int scored=0,top1=0;
+        const auto score=[&](const float *logits,llama_token next){
+            float peak=logits[0];int best=0;
+            for(int v=1;v<vocabSize;++v)if(logits[v]>peak){peak=logits[v];best=v;}
+            double sum=0;for(int v=0;v<vocabSize;++v)sum+=std::exp(double(logits[v]-peak));
+            nll+=std::log(sum)-double(logits[next]-peak);++scored;top1+=(best==next);
+        };
+        phone_fill_reset();
+        std::vector<int64_t> blockStarts;
+        double beginMs=0,processMs=0,syncMs=0,commitMs=0;
+        uint64_t enc0=0,gpu0=0,exec0=0;phone_pipeline_times(&enc0,&gpu0,&exec0);
+        uint64_t build0=0,inputs0=0,reused0=0;phone_graph_times(&build0,&inputs0,&reused0);
+        uint64_t dtot0=0,dpre0=0,dub0=0;phone_decode_times(&dtot0,&dpre0,&dub0);
+        unsigned long long disp0=0,bar0=0;phone_dispatch_counts(&disp0,&bar0);
+        while (at+width<=trajectory.size() && ![self stopRequested]) {
+            llama_batch_ext_clear(sequence.batch);
+            for (int j=0;j<width;++j) {
+                const int row=llama_batch_ext_add_token(sequence.batch,0,trajectory[at+j]);
+                const int p=pos+j;
+                llama_batch_ext_set_pos(sequence.batch,row,&p);
+                llama_batch_ext_set_output_logits(sequence.batch,row,true);
+            }
+            const auto t0=Clock::now();
+            blockStarts.push_back(ggml_time_us());
+            phone_flash_verify_begin(pos);
+            const auto t1=Clock::now();
+            if (llama_process(sequence.ctx,LLAMA_PROCESS_TYPE_DECODE,sequence.batch))
+                throw std::runtime_error("Verification replay failed");
+            const auto t2=Clock::now();
+            llama_synchronize(sequence.ctx);
+            (void)llama_get_logits_ith(sequence.ctx,width-1);
+            const auto t3=Clock::now();
+            phone_flash_verify_commit(width,width);
+            beginMs+=since(t0,t1);processMs+=since(t1,t2);syncMs+=since(t2,t3);commitMs+=since(t3,Clock::now());
+            const double ms=since(t0,Clock::now());
+            blockMillis.push_back(ms);total+=ms;
+            for (int j=0;j<width && at+j+1<trajectory.size();++j)
+                score(llama_get_logits_ith(sequence.ctx,j),trajectory[at+j+1]);
+            pos+=width;at+=width;
+            phone_history_advance(sequence.ctx,pos);
+        }
+        if(getenv("PHONE_FILL_ACTIVE")){
+            printf("verify_block_starts=");
+            for(auto t:blockStarts)printf("%lld,",(long long)t);
+            printf("\nverify_blocks_us=");
+            for(double ms:blockMillis)printf("%.0f,",ms*1000);
+            printf("\n");
+            phone_fill_dump();
+        }
+        NSMutableArray *blocks=[NSMutableArray arrayWithCapacity:blockMillis.size()];
+        for(double ms:blockMillis)[blocks addObject:@(ms)];
+        uint64_t enc1=0,gpu1=0,exec1=0;phone_pipeline_times(&enc1,&gpu1,&exec1);
+        uint64_t build1=0,inputs1=0,reused1=0;phone_graph_times(&build1,&inputs1,&reused1);
+        uint64_t dtot1=0,dpre1=0,dub1=0;phone_decode_times(&dtot1,&dpre1,&dub1);
+        unsigned long long disp1=0,bar1=0;phone_dispatch_counts(&disp1,&bar1);
+        const double nblk=std::max<size_t>(1,blockMillis.size());
+        NSDictionary *phases=@{@"begin":@(beginMs/nblk),@"process":@(processMs/nblk),@"sync":@(syncMs/nblk),@"commit":@(commitMs/nblk),
+                               @"encode":@((enc1-enc0)/1000.0/nblk),@"gpu":@((gpu1-gpu0)/1000.0/nblk),@"exec":@((exec1-exec0)/1000.0/nblk),
+                               @"build":@((build1-build0)/1000.0/nblk),@"inputs":@((inputs1-inputs0)/1000.0/nblk),@"reused":@(reused1-reused0),
+                               @"decode":@((dtot1-dtot0)/1000.0/nblk),@"pre":@((dpre1-dpre0)/1000.0/nblk),@"ubatch":@((dub1-dub0)/1000.0/nblk),
+                               @"dispatches":@((disp1-disp0)/nblk),@"barriers":@((bar1-bar0)/nblk)};
+        sequence.complete=!_cancelled;
+        return @{@"completed":@(!_cancelled),@"mode":@"verify",@"verifyWidth":@(width),
+                 @"verifyPositions":@(at),@"verifyMillis":@(total),@"verifyBlockMillis":blocks,@"verifyPhases":phases,
+                 @"verifyNLL":@(scored?nll/scored:0),@"verifyScored":@(scored),@"verifyTop1":@(top1),
+                 @"verifyReadBytes":@(phone_pread_bytes()-before),
+                 @"verifyExpertBytes":@([&]{uint64_t w=0,r=0,t=0;phone_routing_cost(&w,&r,&t);return t-t0bytes;}()),
+                 @"verifyIOWaitMillis":@([&]{uint64_t w=0,r=0,t=0;phone_routing_cost(&w,&r,&t);return (w-w0)/1000.0;}()),
+                 @"promptEvalMillis":@(millis),@"promptTokens":@(ids.size()),
+                 @"promptTokensDecoded":@(ids.size()-reused),@"promptTokensReused":@(reused),
+                 @"prefillReadBytes":@(prefillRead)};
+    }
     int count=0,thinkingTokens=0,visibleTokens=0;
     const int thinkingBudget=[request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue];
     bool thinking=thinkingBudget>0,forcedClose=false;
@@ -956,7 +1075,14 @@ struct Sequence {
     NSMutableString *replyText=retainReply ? [NSMutableString string] : nil;
     Tokens evaluatedReply;
     std::string pending;
+    Tokens generated;
+    std::optional<Clock::time_point> firstToken;
+    int rounds=0,proposed=0,accepted=0;
+    DFlashDepth depthPolicy(depth);
+    double verifyMillis=0,draftMillis=0;
     const auto emitToken=[&](llama_token id) {
+        if(!firstToken)firstToken=Clock::now();
+        generated.push_back(id);
         const bool wasThinking=thinking;
         if(thinking){
             if(id==close[0])thinking=false;
@@ -980,12 +1106,14 @@ struct Sequence {
     if (speculative) {
         // Each target draw uses the request sampler. A matching proposal lets
         // the next row supply the following draw with the same sampler state.
-        int rounds=0,proposed=0,accepted=0;
+        double phaseSample=0,phaseCommit=0,phaseInject=0;
         llama_token anchor=llama_sampler_sample(sampler.get(),sequence.ctx,-1);
         if (!llama_vocab_is_eog(vocab,anchor))emitToken(anchor);
         while (![self stopRequested] && count<budget && !llama_vocab_is_eog(vocab,anchor)) {
-            const int propose=std::min(depth,budget-count-1);
+            const int propose=std::min(depthPolicy.choose(),budget-count-1);
+            const auto draftStart=Clock::now();
             const Tokens proposal=draft.propose(pos,anchor,propose);
+            draftMillis+=since(draftStart,Clock::now());
             const int width=int(proposal.size());
             llama_batch_ext_clear(sequence.batch);
             for (int j=0;j<width;++j) {
@@ -994,33 +1122,44 @@ struct Sequence {
                 llama_batch_ext_set_pos(sequence.batch,row,&at);
                 llama_batch_ext_set_output_logits(sequence.batch,row,true);
             }
+            const auto verifyStart=Clock::now();
             phone_flash_verify_begin(pos);
             if (llama_process(sequence.ctx,LLAMA_PROCESS_TYPE_DECODE,sequence.batch))
                 throw std::runtime_error("DFlash verification failed");
-            int used=0;
+            llama_synchronize(sequence.ctx);
+            verifyMillis+=since(verifyStart,Clock::now());
+            const auto sampleStart=Clock::now();
+            int used=0,matched=0;
             for (int j=0;j<width;++j) {
                 anchor=llama_sampler_sample(sampler.get(),sequence.ctx,j);
                 ++used;
                 if (llama_vocab_is_eog(vocab,anchor))break;
                 const bool match=j+1<width && anchor==proposal[j+1];
-                accepted+=match;
+                accepted+=match;matched+=match;
                 emitToken(anchor);
                 if (!match || [self stopRequested])break;
             }
+            depthPolicy.observe(width-1,matched);
+            const auto commitStart=Clock::now();
+            phaseSample+=since(sampleStart,commitStart);
             phone_flash_verify_commit(used,width);
             if (used<width && !llama_memory_seq_rm(llama_get_memory(sequence.ctx),0,pos+used,-1))
                 throw std::runtime_error("Could not roll back DFlash verification");
             if (!llama_memory_seq_rm(llama_get_memory(draft.ctx),0,pos,-1))
                 throw std::runtime_error("Could not roll back the DFlash head");
+            const auto injectStart=Clock::now();
+            phaseCommit+=since(commitStart,injectStart);
             if (!_cancelled)draft.inject(pos,used);
+            phaseInject+=since(injectStart,Clock::now());
             if (retainReply)evaluatedReply.insert(evaluatedReply.end(),proposal.begin(),proposal.begin()+used);
             pos+=used;
             phone_history_advance(sequence.ctx,pos);
             ++rounds;
             proposed+=width-1;
         }
-        fprintf(stderr,"flash_dflash rounds=%d proposed=%d accepted=%d reused=%zu draft_reused=%d\n",
-                rounds,proposed,accepted,reused,int(!draftState.empty()));
+        fprintf(stderr,"flash_dflash rounds=%d proposed=%d accepted=%d reused=%zu draft_reused=%d inject_ms=%.1f propose_ms=%.1f\n",
+                rounds,proposed,accepted,reused,int(!draftState.empty()),draft.injectMillis,draft.proposeMillis);
+        fprintf(stderr,"flash_round_phases sample_ms=%.1f commit_ms=%.1f inject_wall_ms=%.1f rounds=%d\n",phaseSample,phaseCommit,phaseInject,rounds);
     } else {
         while(![self stopRequested] && pos<limit && count<budget){
             forcedClose |= thinking && thinkingTokens>=thinkingBudget;
@@ -1035,6 +1174,12 @@ struct Sequence {
             if (retainReply) evaluatedReply.push_back(id);
         }
     }
+    const auto decodeDone=Clock::now();
+    const uint64_t decodeRead=phone_pread_bytes()-readStart-prefillRead;
+    uint64_t waitEnd=0,routeEnd=0,trafficEnd=0;
+    phone_routing_cost(&waitEnd,&routeEnd,&trafficEnd);
+    uint64_t encodeEnd=0,gpuEnd=0,execEnd=0;
+    phone_pipeline_times(&encodeEnd,&gpuEnd,&execEnd);
     bool cleanSequence=true;
     if (replyText && count>0 && pending.empty() && !_cancelled) {
         // The UI serializes the assistant message again before saving. Use the
@@ -1070,7 +1215,19 @@ struct Sequence {
         _pendingChat=dest;
     }
     sequence.complete=cleanSequence && !_cancelled;
-    return @{@"completed":@(!_cancelled),@"estimatedTokens":@(count),@"visibleTokens":@(visibleTokens), @"thinkingTokens":@(thinkingTokens), @"thinkingStarted":@(thinkingBudget>0),
+    NSMutableArray *generatedIds=[NSMutableArray arrayWithCapacity:generated.size()];
+    for(auto id:generated)[generatedIds addObject:@(id)];
+    return @{@"completed":@(!_cancelled),@"estimatedTokens":@(count),
+             @"generatedTokens":generatedIds,
+             @"firstTokenMillis":@(firstToken?since(start,*firstToken):-1.0),
+             @"decodeMillis":@(since(prefillDone,decodeDone)),
+             @"prefillReadBytes":@(prefillRead),@"decodeReadBytes":@(decodeRead),
+             @"decodeExpertBytes":@(trafficEnd-trafficStart),@"decodeIOWaitMillis":@((waitEnd-waitStart)/1000.0),
+             @"decodeRoutingMillis":@((routeEnd-routeStart)/1000.0),
+             @"decodeGPUMillis":@((gpuEnd-gpuStart)/1000.0),@"decodeEncodeMillis":@((encodeEnd-encodeStart)/1000.0),
+             @"decodeExecMillis":@((execEnd-execStart)/1000.0),@"prefillGPUMillis":@(gpuStart/1000.0),
+             @"speculative":@(speculative),@"rounds":@(rounds),@"proposed":@(proposed),@"accepted":@(accepted),
+             @"verifyMillis":@(verifyMillis),@"draftMillis":@(draftMillis),@"draftDepth":@(speculative?depth:0),@"depthCounts":@[@(depthPolicy.counts[0]),@(depthPolicy.counts[1]),@(depthPolicy.counts[2]),@(depthPolicy.counts[3]),@(depthPolicy.counts[4])],@"visibleTokens":@(visibleTokens), @"thinkingTokens":@(thinkingTokens), @"thinkingStarted":@(thinkingBudget>0),
              @"thinkingForcedClosed":@(forcedClose), @"thinkingClosedNaturally":@(thinkingBudget>0 && !thinking && !forcedClose),
              @"modelLoadMillis":@0,@"promptEvalMillis":@(millis),@"promptTokens":@(ids.size()),
              @"promptTokensDecoded":@(ids.size()-reused),@"promptTokensReused":@(reused)};

@@ -790,8 +790,26 @@ struct phone_fill_sample {
     int64_t submit,start,read_at,read_done,finish;
     size_t bytes;
 };
-static std::array<phone_fill_sample,4096> phone_fill_samples{};
+static std::array<phone_fill_sample,32768> phone_fill_samples{};
 static std::atomic<unsigned> phone_fill_cursor{0};
+// Router callback spans (kind 'P' forecast, 'S' selection) on the same clock as fill spans.
+struct phone_route_event {char kind;int layer;int64_t begin,end;};
+static std::array<phone_route_event,32768> phone_route_events{};
+static std::atomic<unsigned> phone_route_cursor{0};
+static bool phone_fill_tracing(int layer){
+    static const bool active=getenv("PHONE_FILL_ACTIVE")!=nullptr,all=getenv("PHONE_FILL_ALL")!=nullptr;
+    return active && (all || layer==14 || layer==35 || layer==18);
+}
+struct phone_route_scope {
+    phone_route_event *event=nullptr;
+    phone_route_scope(char kind,int layer){
+        if(!phone_fill_tracing(layer))return;
+        const unsigned i=phone_route_cursor.fetch_add(1,std::memory_order_relaxed);
+        if(i<phone_route_events.size()){event=&phone_route_events[i];*event={kind,layer,ggml_time_us(),0};}
+    }
+    ~phone_route_scope(){if(event)event->end=ggml_time_us();}
+};
+extern "C" void phone_fill_reset(){phone_fill_cursor=0;phone_route_cursor=0;}
 static thread_local phone_fill_sample *phone_current_fill=nullptr;
 extern "C" void phone_fill_dump(){
     unsigned count=std::min<unsigned>(phone_fill_cursor.load(),phone_fill_samples.size());
@@ -801,6 +819,12 @@ extern "C" void phone_fill_dump(){
                v.layer,v.step,v.slot,v.expert,v.projection,(long long)v.submit,(long long)v.start,(long long)v.read_at,
                (long long)v.read_done,(long long)v.finish,v.bytes);
     }
+    count=std::min<unsigned>(phone_route_cursor.load(),phone_route_events.size());
+    for(unsigned i=0;i<count;++i){
+        const auto &e=phone_route_events[i];
+        printf("route_span kind=%c layer=%d begin=%lld end=%lld\n",e.kind,e.layer,(long long)e.begin,(long long)e.end);
+    }
+    fflush(stdout);
 }
 static void phone_store_major_down(const uint8_t *src,uint8_t *dst,size_t bytes){
     constexpr size_t expert_bytes=2048*16*18;
@@ -1579,11 +1603,11 @@ static void phone_issue_copy(phone_router_state & state,int expert,int slot,bool
         static const unsigned width=getenv("PHONE_READ_WORKERS")?std::clamp(atoi(getenv("PHONE_READ_WORKERS")),1,12):0;
         auto target=width?phone_read_queue(width):queue;
         auto *job=new phone_copy_job{&state,expert,slot,first,end,offset,bytes};
-        if((state.index==14 || state.index==35 || state.index==18) && getenv("PHONE_FILL_ACTIVE")){
+        if(phone_fill_tracing(state.index)){
             unsigned i=phone_fill_cursor.fetch_add(1,std::memory_order_relaxed);
             if(i<phone_fill_samples.size()){
                 auto &v=phone_fill_samples[i];v.layer=state.index;v.step=state.clock;v.slot=slot;v.expert=expert;
-                v.projection=first;v.submit=ggml_time_us();job->trace=&v;
+                v.projection=first;v.submit=ggml_time_us();v.bytes=0;v.start=v.read_at=v.read_done=v.finish=0;job->trace=&v;
             }
         }
         static const unsigned dedicated=getenv("PHONE_PREAD_POOL")?std::clamp(atoi(getenv("PHONE_PREAD_POOL")),1,24):0;
@@ -2615,6 +2639,7 @@ extern "C" void phone_report_earlier(const float *scores,int rows,int layer,int 
 }
 static void phone_predict_rows(void *ptr,const float *forecast,int rows){
     auto &state=*static_cast<phone_router_state *>(ptr);
+    phone_route_scope traced('P',state.index);
     if(getenv("PHONE_HINT_DEPTH"))phone_hint_epochs[state.index].fetch_add(1,std::memory_order_release);
     phone_wait_seed(state);
     const bool frontier=getenv("PHONE_FRONTIER_ACTIVE");
@@ -3090,6 +3115,7 @@ static void phone_select_rows(phone_router_state &state,const float *scores,int3
 // Keep the physical weights for earlier rows alive while logical residency advances by one token.
 static void phone_publish_rows(void *ptr,const float *scores,int32_t *maps,int rows,int from_forecast) {
     auto &state=*static_cast<phone_router_state *>(ptr);
+    phone_route_scope traced(from_forecast?'F':'S',state.index);
     GGML_ASSERT(rows>=1 && rows<=8 && state.slot_owner.size()<=128);
     if(state.select_after_routing){
         GGML_ASSERT(!from_forecast);
@@ -8013,6 +8039,11 @@ ggml_tensor * llm_graph_context::build_rs(
     GGML_UNUSED(rs_size);
     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
 
+    if(getenv("PHONE_RS_TRACE") && state_size==524288){
+        static unsigned seen=0;const unsigned key=1u<<(int(in_place)*2+int(rs_zero<0));
+        if(!(seen&key) && (seen|=key))printf("build_rs_state in_place=%d from_cache=%d getter=%d rs_zero=%d n_rs=%u n_seqs=%d copy_ne=%lld\n",
+                        int(in_place),int(from_cache),int(bool(get_state_rows)),rs_zero,n_rs,n_seqs,(long long)state_copy->ne[0]);
+    }
     if(getenv("PHONE_STATE_VIEW") && in_place && from_cache && !get_state_rows &&
        rs_zero<0 && n_rs==uint32_t(n_seqs)){
         // set_inputs still publishes the row indices on graphs that take the identity path.

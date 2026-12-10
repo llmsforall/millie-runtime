@@ -1478,16 +1478,21 @@ int32_t llama_memory_recurrent_context::get_rs_z() const {
 
 bool llama_memory_recurrent_context::get_rs_in_place() const {
     // rollback snapshots, zeroed states and extra states go through the gather
+    static int traced = 0;
+    const bool trace = getenv("PHONE_RS_TRACE") && traced < 8;
     if (is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
+        if (trace && !is_full) { ++traced; printf("rs_in_place=0 snapshots=%d rs_z=%d n=%u n_seqs=%u\n", int(get_rs_snapshots()), mem->rs_z, mem->n, get_ubatch().n_seqs); }
         return false;
     }
 
     for (uint32_t i = 0; i < mem->n; ++i) {
         // s_copy() would also reset the rollback idx, which set_input reads later
         if (mem->cells[mem->head + i].src0 != (int32_t) (mem->head + i)) {
+            if (trace) { ++traced; printf("rs_in_place=0 src0=%d head=%u i=%u\n", mem->cells[mem->head + i].src0, mem->head, i); }
             return false;
         }
     }
+    if (trace) { ++traced; printf("rs_in_place=1\n"); }
 
     return true;
 }

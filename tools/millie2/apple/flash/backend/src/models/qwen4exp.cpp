@@ -567,7 +567,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     if(getenv("PHONE_HC_DOWN") && hc==4 && (nt<=5 || (nt==8 && getenv("PHONE_NATIVE_EIGHT") && w_down && w_down->type==GGML_TYPE_Q8_0)) && loras->empty() && w_down &&
        (w_down->type==GGML_TYPE_Q4_0 ||
         (nt==1 && getenv("PHONE_BF16_HC_PROJECT") && w_down->type==GGML_TYPE_BF16) ||
-        (getenv("PHONE_Q8_HC_DOWN") && w_down->type==GGML_TYPE_Q8_0 && (nt==1 || nt==4 || nt==8))) &&
+        (getenv("PHONE_Q8_HC_DOWN") && w_down->type==GGML_TYPE_Q8_0 && (nt==1 || nt==4 || nt==8 || (getenv("PHONE_HC_KSPLIT") && (nt==3 || nt==5))))) &&
        w_down->ne[0]==8192 && w_down->ne[1]==256 && ggml_is_contiguous(w_down) && ggml_is_contiguous(xn) &&
        (!w_inject || (w_inject->type==w_down->type && w_inject->ne[0]==8192 && w_inject->ne[1]==4 && ggml_is_contiguous(w_inject))) &&
        !get_weight_scale(w_down) && !get_input_scale(w_down) && build_hadamard_input(w_down,xn)==xn &&
@@ -626,7 +626,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
         mixed=ggml_custom_4d(ctx0,GGML_TYPE_F32,2048,nt,1,1,inputs,3,cpu,4,nullptr);
         mixed->op_params[10]=8;mixed->op_params[GGML_MAX_OP_PARAMS/4-1]=0x51424843;
     }else if (std::getenv("PHONE_HC_MIX") && (nt<=5 || (nt==8 && getenv("PHONE_NATIVE_EIGHT") && w_up->type==GGML_TYPE_Q8_0)) && hc==4 && n_embd%4==0 && loras->empty() &&
-            (w_up->type==GGML_TYPE_Q4_0 || (getenv("PHONE_Q8_HC_MIX") && w_up->type==GGML_TYPE_Q8_0 && (nt==1 || nt==4 || nt==8)) || (getenv("PHONE_BF16_HC_MIX") && w_up->type==GGML_TYPE_BF16 && nt==1)) && w_up->ne[0]==256 && w_up->ne[1]==4*n_embd &&
+            (w_up->type==GGML_TYPE_Q4_0 || (getenv("PHONE_Q8_HC_MIX") && w_up->type==GGML_TYPE_Q8_0 && (nt==1 || nt==4 || nt==8 || (getenv("PHONE_HC_ROWS") && (nt==3 || nt==5)))) || (getenv("PHONE_BF16_HC_MIX") && w_up->type==GGML_TYPE_BF16 && nt==1)) && w_up->ne[0]==256 && w_up->ne[1]==4*n_embd &&
             ggml_is_contiguous(w_up) && ggml_is_contiguous(lo) && ggml_is_contiguous(xn) &&
             lo->type==GGML_TYPE_F32 && xn->type==GGML_TYPE_F32) {
         auto cpu=[](ggml_tensor *dst,int ith,int nth,void *) {
@@ -1004,7 +1004,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             auto *a=model.layers[il].hc_ffn_down,*b=model.layers[dest_layer].hc_ffn_down;
             auto *inject=model.layers[il].hc_ffn_inject;
             auto usable=[&](ggml_tensor *w,int rows){
-                return w && (w->type==GGML_TYPE_Q4_0 || (getenv("PHONE_Q8_HC_DOWN") && w->type==GGML_TYPE_Q8_0 && (ubatch.n_tokens==1 || ubatch.n_tokens==4))) && w->ne[0]==8192 && w->ne[1]==rows &&
+                return w && (w->type==GGML_TYPE_Q4_0 || (getenv("PHONE_Q8_HC_DOWN") && w->type==GGML_TYPE_Q8_0 && (ubatch.n_tokens==1 || ubatch.n_tokens==4 ||
+                    (getenv("PHONE_HC_KSPLIT") && (ubatch.n_tokens==3 || ubatch.n_tokens==5))))) && w->ne[0]==8192 && w->ne[1]==rows &&
                        ggml_nrows(w)==rows && ggml_is_contiguous(w) && !get_weight_scale(w) && !get_input_scale(w) &&
                        build_hadamard_input(w,norm_actual)==norm_actual;
             };
