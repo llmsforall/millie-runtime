@@ -137,7 +137,8 @@ struct DFlashDepth {
         if (const char *f=getenv("MILLIE_FLASH_DFLASH_FLOOR")) floor=std::clamp(atoi(f),0,1);
         if (const char *costs=getenv("MILLIE_FLASH_DFLASH_COSTS")) {
             double parsed[6];
-            if (sscanf(costs,"%lf,%lf,%lf,%lf,%lf,%lf",parsed,parsed+1,parsed+2,parsed+3,parsed+4,parsed+5)==6)
+            if (sscanf(costs,"%lf,%lf,%lf,%lf,%lf,%lf",parsed,parsed+1,parsed+2,parsed+3,parsed+4,parsed+5)==6 &&
+                std::all_of(parsed,parsed+6,[](double ms){return std::isfinite(ms) && ms>0;}))
                 std::copy(parsed,parsed+6,cost);
         }
     }

@@ -245,7 +245,11 @@ static int advance(state &layer,const float *prediction) {
             std::copy(winners.begin(),winners.end(),next.begin());
             const int fresh=layer.position*8;
             for(int j=0;j<8;++j){layer.save_change(j,winners[j]);layer.age[winners[j]]=fresh+7-j;}
-            int n=8;for(int e:layer.recent)if(layer.age[e]<fresh){next[n++]=e;if(n==residents)break;}
+            int n=8;
+            for(int i=0;i<residents && n<residents;++i){
+                const int expert=layer.recent[i];
+                if(layer.age[expert]<fresh)next[n++]=expert;
+            }
             layer.recent=next;
             ++layer.position;
             if(layer.record_order){

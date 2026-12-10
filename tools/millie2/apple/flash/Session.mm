@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -519,17 +520,30 @@ struct Sequence {
 #endif
         }
     }
+    const auto saveEnvironment=[&](const char *name){
+        const char *old=getenv(name);
+        _environment.try_emplace(name,old?std::optional<std::string>(old):std::nullopt);
+    };
+    NSMutableDictionary *cacheOverrides=[NSMutableDictionary dictionary];
     for(NSString *key in profileOverrides){
         // null and false remove a switch: most PHONE_* switches only test whether the variable exists.
         id value=profileOverrides[key];
         const bool off=[value isKindOfClass:NSNull.class] ||
             ([value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value)==CFBooleanGetTypeID() && ![value boolValue]);
-        if(off)[env removeObjectForKey:key];
-        else env[key]=[NSString stringWithFormat:@"%@",profileOverrides[key]];
+        if(off){
+            [env removeObjectForKey:key];
+            saveEnvironment(key.UTF8String);
+            unsetenv(key.UTF8String);
+            cacheOverrides[key]=NSNull.null;
+        }else{
+            NSString *setting=[NSString stringWithFormat:@"%@",value];
+            env[key]=setting;
+            cacheOverrides[key]=setting;
+        }
     }
     for(NSString *key in env){
-        const char *name=key.UTF8String,*old=getenv(name);
-        _environment[name]=old?std::optional<std::string>(old):std::nullopt;
+        const char *name=key.UTF8String;
+        saveEnvironment(name);
         setenv(name,[env[key] UTF8String],1);
     }
     ggml_metal_env_reset();
@@ -544,6 +558,17 @@ struct Sequence {
     if(env[@"PHONE_VISIBLE_QSA"])_cache/="qsa-mask-v2";
     if (NSString *residents = env[@"PHONE_FLASH_RESIDENTS"])
         _cache /= std::string("resident") + residents.UTF8String;
+    // Preserve the default cache location and segregate explicit tuning profiles.
+    for(NSString *key in @[@"PHONE_FLASH_EXEMPTS", @"PHONE_HC_WIDE", @"PHONE_HC_KSPLIT", @"PHONE_HC_ROWS",
+                          @"PHONE_PAIRED_HC", @"PHONE_HEAD_STREAM", @"PHONE_HEAD_STAGE", @"PHONE_HEAD_ROWS",
+                          @"PHONE_HEAD_FLOAT4"]){
+        if(const char *value=getenv(key.UTF8String))cacheOverrides[key]=[NSString stringWithUTF8String:value];
+    }
+    if(cacheOverrides.count){
+        NSData *identity=[NSJSONSerialization dataWithJSONObject:cacheOverrides options:NSJSONWritingSortedKeys error:nil];
+        if(!identity)throw std::runtime_error("Invalid Flash profile overrides");
+        _cache /= "profile-"+digest(identity.bytes,identity.length);
+    }
     fs::create_directories(_cache);
     _cacheLock=open((_cache/"session.lock").c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
     if(_cacheLock<0 || flock(_cacheLock,LOCK_EX|LOCK_NB))
@@ -722,11 +747,39 @@ struct Sequence {
     const uint64_t readStart=phone_pread_bytes();
     using Clock=std::chrono::steady_clock;
     const auto since=[](Clock::time_point from,Clock::time_point to){return std::chrono::duration<double,std::milli>(to-from).count();};
-    // Replay a recorded trajectory as target verification blocks (benchmarking).
+    size_t trajectorySize=0;
+    bool verifying=false;
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
     Tokens trajectory;
-    for(NSNumber *id in request[@"verifyTrajectory"])trajectory.push_back(id.intValue);
-    const int verifyWidth=[request[@"verifyWidth"] intValue];
-    const bool verifying=generate && !trajectory.empty() && verifyWidth>=1 && verifyWidth<=5;
+    int verifyWidth=0;
+    const bool noCapture=[request[@"benchNoCapture"] boolValue];
+    if (id rawTrajectory=request[@"verifyTrajectory"]; rawTrajectory) {
+        id rawWidth=request[@"verifyWidth"];
+        if(!generate || ![rawTrajectory isKindOfClass:NSArray.class] ||
+           ![rawWidth isKindOfClass:NSNumber.class])
+            throw std::invalid_argument("Invalid verification replay");
+        NSArray *tokens=rawTrajectory;
+        const double width=[rawWidth doubleValue];
+        if(width<1 || width>5 || width!=std::floor(width) ||
+           tokens.count<NSUInteger(width) || tokens.count>size_t(budget))
+            throw std::invalid_argument("Invalid verification replay size");
+        verifyWidth=int(width);
+        const int vocabSize=llama_vocab_n_tokens(vocab);
+        trajectory.reserve(tokens.count);
+        for(id token in tokens){
+            if(![token isKindOfClass:NSNumber.class])
+                throw std::invalid_argument("Invalid verification token");
+            const double value=[token doubleValue];
+            if(!std::isfinite(value) || value<0 || value>=vocabSize || value!=std::floor(value))
+                throw std::invalid_argument("Invalid verification token");
+            trajectory.push_back(int(value));
+        }
+        trajectorySize=trajectory.size();
+        verifying=true;
+    }
+#else
+    constexpr bool noCapture=false;
+#endif
     NSString *chat=request[@"conversationId"];
     // Each distinct system prompt and tool list keeps its own prefix, so
     // conversations with different instructions do not evict each other.
@@ -831,7 +884,7 @@ struct Sequence {
     if(_compactExpertBanks || speculative || verifying){
         // The archive takes over at 8192. A shorter bounded request needs only
         // its live tokens and one batch of padding in the KV allocation.
-        const size_t liveTokens=ids.size()+std::max(size_t(budget),trajectory.size())+cp.n_ubatch+(speculative || verifying?8:0);
+        const size_t liveTokens=ids.size()+std::max(size_t(budget),trajectorySize)+cp.n_ubatch+(speculative || verifying?8:0);
         if(liveTokens<8192)cp.n_ctx=uint32_t((liveTokens+255)/256*256);
     }
     cp.n_rs_seq=speculative || verifying?5:0;
@@ -876,12 +929,12 @@ struct Sequence {
             captures[int(length)].push_back(path);
     };
     // Benchmarks measure the whole prompt without writing prefix checkpoints.
-    if(generate && ![request[@"benchNoCapture"] boolValue]){
+    if(generate && !noCapture){
         if(systemTokens.size()<=ids.size() && std::equal(systemTokens.begin(),systemTokens.end(),ids.begin()))
             capture(systemTokens.size(),systemPath,systemMatch);
         if([request[@"cacheTurn"] boolValue] && chat.length)capture(turnEnd,dest,chatMatch);
     }
-    const bool retainInputBlock=generate && chat.length && ![request[@"cacheTurn"] boolValue];
+    const bool retainInputBlock=generate && !noCapture && chat.length && ![request[@"cacheTurn"] boolValue];
     std::unique_ptr<WorkingDirectory> inputBlock;
     while(pos<int(ids.size()) && ![self stopRequested]){
         // Bound the archived query union and leave room for the four live tail rows.
@@ -976,6 +1029,7 @@ struct Sequence {
             else unsetenv("PHONE_FLASH_ACTIVE_RANK");
         }
     } decodePhase;
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
     if (verifying) {
         // Each block is evaluated and fully committed, so the next block sees
         // the same KV, recurrent state and expert residency as real decoding.
@@ -1060,6 +1114,7 @@ struct Sequence {
                  @"promptTokensDecoded":@(ids.size()-reused),@"promptTokensReused":@(reused),
                  @"prefillReadBytes":@(prefillRead)};
     }
+#endif
     int count=0,thinkingTokens=0,visibleTokens=0;
     const int thinkingBudget=[request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue];
     bool thinking=thinkingBudget>0,forcedClose=false;
@@ -1075,14 +1130,18 @@ struct Sequence {
     NSMutableString *replyText=retainReply ? [NSMutableString string] : nil;
     Tokens evaluatedReply;
     std::string pending;
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
     Tokens generated;
+#endif
     std::optional<Clock::time_point> firstToken;
     int rounds=0,proposed=0,accepted=0;
     DFlashDepth depthPolicy(depth);
     double verifyMillis=0,draftMillis=0;
     const auto emitToken=[&](llama_token id) {
         if(!firstToken)firstToken=Clock::now();
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
         generated.push_back(id);
+#endif
         const bool wasThinking=thinking;
         if(thinking){
             if(id==close[0])thinking=false;
@@ -1215,10 +1274,14 @@ struct Sequence {
         _pendingChat=dest;
     }
     sequence.complete=cleanSequence && !_cancelled;
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
     NSMutableArray *generatedIds=[NSMutableArray arrayWithCapacity:generated.size()];
     for(auto id:generated)[generatedIds addObject:@(id)];
+#endif
     return @{@"completed":@(!_cancelled),@"estimatedTokens":@(count),
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
              @"generatedTokens":generatedIds,
+#endif
              @"firstTokenMillis":@(firstToken?since(start,*firstToken):-1.0),
              @"decodeMillis":@(since(prefillDone,decodeDone)),
              @"prefillReadBytes":@(prefillRead),@"decodeReadBytes":@(decodeRead),
