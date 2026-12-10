@@ -447,14 +447,14 @@ struct Sequence {
         _prefillThreads=std::min<NSUInteger>(6, NSProcessInfo.processInfo.activeProcessorCount);
     }
     if (ram < 9000000000ULL) {
-        NSString *residents = ram < 7000000000ULL ? @"24" : @"48";
+        const bool compactTier=ram < 7000000000ULL;
         [env removeObjectForKey:@"PHONE_RESIDENT64"];
-        env[@"PHONE_FLASH_RESIDENTS"] = residents;
-        env[@"PHONE_PHYSICAL_SLOTS"] = residents;
-        if (ram < 7000000000ULL) {
-            env[@"PHONE_BIAS"]=@"1.5";
-            env[@"PHONE_FLASH_ONE_EXEMPT"]=@"1";
-            [env removeObjectForKey:@"PHONE_NO_EXCEPTION"];
+        env[@"PHONE_FLASH_RESIDENTS"] = compactTier ? @"24" : @"32";
+        env[@"PHONE_PHYSICAL_SLOTS"] = compactTier ? @"24" : @"40";
+        env[@"PHONE_BIAS"]=@"1.5";
+        env[@"PHONE_FLASH_ONE_EXEMPT"]=@"1";
+        [env removeObjectForKey:@"PHONE_NO_EXCEPTION"];
+        if (compactTier) {
             _liveBatchLimit=384;
             _compactExpertBanks=_bf16Prefill;
             if (_compactExpertBanks) {

@@ -45,10 +45,15 @@ Download [Millie 2 Flash Preview from Hugging Face](https://huggingface.co/llmsf
 `Millie-2-Flash-preview` GGUF shards and `flash-router.bin`. The first shard
 contains the tokenizer. For API requests, use `millie-2-flash-preview` as
 the model ID. The model accepts up to 1,048,576 tokens including the requested
-output. Generation uses the trained lookahead router with 64 eligible experts per layer,
-a +0.5 residency bias and zero exceptions. On iPhones with 7 GB to under 9 GB
-of physical memory, the eligible set is 48. Below 7 GB, it is 24 with a +1.5
-bias and one cold-expert exception. Apple Metal streams older attention blocks from disk. Linux and Windows use native attention with Q8 keys and values. Memory requirements increase with prompt length on these platforms. The desktop launcher accepts `--context` on Linux and Windows to set a smaller limit.
+output. The trained lookahead router defaults to 64 eligible experts per layer,
+a +0.5 residency bias, and zero exceptions. iPhones with 7 GB to under 9 GB
+of physical memory use 32 eligible experts per layer, 40 physical weight slots,
+a +1.5 bias, and one cold-expert exception. Below 7 GB, the eligible set is 24
+with a +1.5 bias and one cold-expert exception. Apple Metal streams older
+attention blocks from disk. Linux and Windows use native attention with Q8 keys
+and values. Memory requirements increase with prompt length on these
+platforms. The desktop launcher accepts `--context` on Linux and Windows to
+set a smaller limit.
 
 The server caches the system prefix and conversation prefix. Clients can
 supply a stable `conversation_id` to retain separate conversations across
