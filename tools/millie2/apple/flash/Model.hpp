@@ -1,5 +1,6 @@
 #pragma once
 
+#include "backend/src/models/flash-residency.h"
 #include "llama.h"
 
 #include <array>
@@ -17,8 +18,8 @@ namespace millie2::flash {
 inline llama_model *loadTarget(const std::filesystem::path &firstShard, llama_model_params params) {
     const auto router = firstShard.parent_path() / "flash-router.bin";
     constexpr size_t layers = 40;
-    constexpr size_t resident = 64;
-    constexpr size_t matrixBytes = (8 * 2048 + 256 * 8) * sizeof(float);
+    constexpr size_t resident = flash_preview::trained_seed_count;
+    constexpr size_t matrixBytes = (8 * 2048 + flash_preview::adapter_expert_count * 8) * sizeof(float);
     constexpr size_t routerBytes = layers * resident + (layers - 1) * matrixBytes;
     std::ifstream input(router, std::ios::binary | std::ios::ate);
     if (!input || input.tellg() != std::streamoff(routerBytes)) {
@@ -27,7 +28,7 @@ inline llama_model *loadTarget(const std::filesystem::path &firstShard, llama_mo
     input.seekg(0);
     for (size_t layer = 0; layer < layers; ++layer) {
         std::array<unsigned char, resident> ids;
-        std::bitset<256> seen;
+        std::bitset<flash_preview::adapter_expert_count> seen;
         if (!input.read(reinterpret_cast<char *>(ids.data()), ids.size())) {
             throw std::runtime_error("Could not read Flash resident experts");
         }

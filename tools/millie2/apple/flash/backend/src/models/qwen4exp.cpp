@@ -24,8 +24,12 @@ static ggml_tensor *flash_first_history() {
     }();
     return tensor;
 }
+static bool use_gpu_first_mask(){
+    return getenv("PHONE_GPU_FIRST_MASK") && flash_preview::resident_count(64)==64;
+}
 extern "C" void phone_flash_verify_begin(int pos){
-    if(getenv("PHONE_GPU_FIRST_MASK")){
+    const bool gpu_first=use_gpu_first_mask();
+    if(gpu_first){
         auto *t=flash_first_history();
         auto &layer=flash_preview::layers()[0];
         if(getenv("PHONE_LIVE_FIRST_MASK")){
@@ -40,7 +44,7 @@ extern "C" void phone_flash_verify_begin(int pos){
     const bool lean=getenv("PHONE_ROUTE_UNDO")!=nullptr;
     for(auto &l:layers){
         GGML_ASSERT(l.position==pos);l.history_start=pos;
-        l.delta_history=lean && (&l!=&layers[0] || !getenv("PHONE_GPU_FIRST_MASK"));
+        l.delta_history=lean && (&l!=&layers[0] || !gpu_first);
         if(!l.delta_history)l.history[0]=l.age;
         l.record_order=lean && getenv("PHONE_VERIFY_ORDERS") && l.delta_history;
         if(l.record_order){
@@ -51,7 +55,8 @@ extern "C" void phone_flash_verify_begin(int pos){
     static bool seen=false;if(lean && !seen){seen=true;puts("routing_undo_entries=8");}
 }
 extern "C" void phone_flash_verify_commit(int keep,int width){
-    if(getenv("PHONE_GPU_FIRST_MASK")){
+    const bool gpu_first=use_gpu_first_mask();
+    if(gpu_first){
         auto *t=flash_first_history();
         int ran=0;ggml_backend_tensor_get(t,&ran,(6*256+1)*sizeof(int),sizeof(ran));
         if(ran){
@@ -82,10 +87,10 @@ extern "C" void phone_flash_verify_commit(int keep,int width){
     }
     for(auto &l:flash_preview::layers()){
         GGML_ASSERT(l.position==l.history_start+width && keep<=width);
-        if(keep!=width || (&l==&flash_preview::layers()[0] && getenv("PHONE_GPU_FIRST_MASK")))l.order_valid=false;
+        if(keep!=width || (&l==&flash_preview::layers()[0] && gpu_first))l.order_valid=false;
         if(l.record_order && keep!=width && (l.saved_order&(1u<<keep))){
             l.recent=l.recent_history.at(keep);l.order_valid=true;
-            static bool seen=false;if(!seen){seen=true;puts("restored_resident_order=64");}
+            static bool seen=false;if(!seen){seen=true;printf("restored_resident_order=%d\n",flash_preview::resident_count(64));}
         }
         l.record_order=false;
         if(l.delta_history){
@@ -96,17 +101,18 @@ extern "C" void phone_flash_verify_commit(int keep,int width){
     }
 }
 extern "C" void millie_flash_release_router_weights(){flash_preview::release_forecast_tensors();}
-extern "C" void millie_flash_reset_router(){flash_preview::layers()=flash_preview::load_layers();}
-extern "C" void phone_flash_layer_seeds(int layer_index,uint8_t *seeds){
+extern "C" void millie_flash_reset_router(){flash_preview::layers()=std::move(*flash_preview::load_layers());}
+extern "C" void phone_flash_layer_seeds(int layer_index,uint8_t *seeds,int count){
     const auto &layer=flash_preview::layers().at(layer_index);
     GGML_ASSERT(layer.position>0 || getenv("PHONE_FLASH_MTP"));
     std::array<int,256> order;
     std::iota(order.begin(),order.end(),0);
-    std::partial_sort(order.begin(),order.begin()+64,order.end(),[&](int a,int b){return layer.age[a]>layer.age[b];});
-    std::copy_n(order.begin(),64,seeds);
+    GGML_ASSERT(count>=0 && count<=int(order.size()));
+    std::partial_sort(order.begin(),order.begin()+count,order.end(),[&](int a,int b){return layer.age[a]>layer.age[b];});
+    std::copy_n(order.begin(),count,seeds);
 }
-extern "C" void phone_flash_prompt_seeds(uint8_t *seeds){
-    for(int layer=1;layer<40;++layer)phone_flash_layer_seeds(layer,seeds+64*(layer-1));
+extern "C" void phone_flash_prompt_seeds(uint8_t *seeds,int count){
+    for(int layer=1;layer<40;++layer)phone_flash_layer_seeds(layer,seeds+count*(layer-1),count);
 }
 const int *flash_advance_ages(int il,const float *prediction,int &cutoff){
     auto &layer=flash_preview::layers().at(il);
@@ -149,6 +155,9 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
 }
 
 void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+    if (getenv("PHONE_FLASH_ROUTER")) {
+        flash_preview::validate_router_layout(hparams.n_expert, hparams.n_expert_used_max());
+    }
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -567,7 +576,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     if(getenv("PHONE_HC_DOWN") && hc==4 && (nt<=5 || (nt==8 && getenv("PHONE_NATIVE_EIGHT") && w_down && w_down->type==GGML_TYPE_Q8_0)) && loras->empty() && w_down &&
        (w_down->type==GGML_TYPE_Q4_0 ||
         (nt==1 && getenv("PHONE_BF16_HC_PROJECT") && w_down->type==GGML_TYPE_BF16) ||
-        (getenv("PHONE_Q8_HC_DOWN") && w_down->type==GGML_TYPE_Q8_0 && (nt==1 || nt==4 || nt==8))) &&
+        (getenv("PHONE_Q8_HC_DOWN") && w_down->type==GGML_TYPE_Q8_0 && (nt==1 || nt==4 || nt==8 || (getenv("PHONE_HC_KSPLIT") && (nt==3 || nt==5))))) &&
        w_down->ne[0]==8192 && w_down->ne[1]==256 && ggml_is_contiguous(w_down) && ggml_is_contiguous(xn) &&
        (!w_inject || (w_inject->type==w_down->type && w_inject->ne[0]==8192 && w_inject->ne[1]==4 && ggml_is_contiguous(w_inject))) &&
        !get_weight_scale(w_down) && !get_input_scale(w_down) && build_hadamard_input(w_down,xn)==xn &&
@@ -626,7 +635,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
         mixed=ggml_custom_4d(ctx0,GGML_TYPE_F32,2048,nt,1,1,inputs,3,cpu,4,nullptr);
         mixed->op_params[10]=8;mixed->op_params[GGML_MAX_OP_PARAMS/4-1]=0x51424843;
     }else if (std::getenv("PHONE_HC_MIX") && (nt<=5 || (nt==8 && getenv("PHONE_NATIVE_EIGHT") && w_up->type==GGML_TYPE_Q8_0)) && hc==4 && n_embd%4==0 && loras->empty() &&
-            (w_up->type==GGML_TYPE_Q4_0 || (getenv("PHONE_Q8_HC_MIX") && w_up->type==GGML_TYPE_Q8_0 && (nt==1 || nt==4 || nt==8)) || (getenv("PHONE_BF16_HC_MIX") && w_up->type==GGML_TYPE_BF16 && nt==1)) && w_up->ne[0]==256 && w_up->ne[1]==4*n_embd &&
+            (w_up->type==GGML_TYPE_Q4_0 || (getenv("PHONE_Q8_HC_MIX") && w_up->type==GGML_TYPE_Q8_0 && (nt==1 || nt==4 || nt==8 || (getenv("PHONE_HC_ROWS") && (nt==3 || nt==5)))) || (getenv("PHONE_BF16_HC_MIX") && w_up->type==GGML_TYPE_BF16 && nt==1)) && w_up->ne[0]==256 && w_up->ne[1]==4*n_embd &&
             ggml_is_contiguous(w_up) && ggml_is_contiguous(lo) && ggml_is_contiguous(xn) &&
             lo->type==GGML_TYPE_F32 && xn->type==GGML_TYPE_F32) {
         auto cpu=[](ggml_tensor *dst,int ith,int nth,void *) {
@@ -1004,7 +1013,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             auto *a=model.layers[il].hc_ffn_down,*b=model.layers[dest_layer].hc_ffn_down;
             auto *inject=model.layers[il].hc_ffn_inject;
             auto usable=[&](ggml_tensor *w,int rows){
-                return w && (w->type==GGML_TYPE_Q4_0 || (getenv("PHONE_Q8_HC_DOWN") && w->type==GGML_TYPE_Q8_0 && (ubatch.n_tokens==1 || ubatch.n_tokens==4))) && w->ne[0]==8192 && w->ne[1]==rows &&
+                return w && (w->type==GGML_TYPE_Q4_0 || (getenv("PHONE_Q8_HC_DOWN") && w->type==GGML_TYPE_Q8_0 && (ubatch.n_tokens==1 || ubatch.n_tokens==4 ||
+                    (getenv("PHONE_HC_KSPLIT") && (ubatch.n_tokens==3 || ubatch.n_tokens==5))))) && w->ne[0]==8192 && w->ne[1]==rows &&
                        ggml_nrows(w)==rows && ggml_is_contiguous(w) && !get_weight_scale(w) && !get_input_scale(w) &&
                        build_hadamard_input(w,norm_actual)==norm_actual;
             };
@@ -1159,7 +1169,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         if (flash && (!flash_pipe || il==0)) {
             auto *raw=build_lora_mm(model.layers[il].ffn_gate_inp,cur);
             const bool live_first=getenv("PHONE_LIVE_FIRST_MASK") && (raw->ne[1]==1 || raw->ne[1]==4);
-            if(il==0 && flash_pipe && getenv("PHONE_GPU_FIRST_MASK") &&
+            if(il==0 && flash_pipe && use_gpu_first_mask() &&
                 (live_first || (raw->ne[1]==4 && flash_preview::layers()[0].history_start>=0))){
                 auto *hist=flash_first_history();
                 ggml_tensor *sources[]={raw,hist};

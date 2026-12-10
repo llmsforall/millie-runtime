@@ -1171,12 +1171,30 @@ static char phone_measure_kernel(const struct ggml_tensor *n){
         case 0x51424744:return 'G';
         case 0x51425370:return 'U';
         case 0x51425371:return 'W';
+        case 0x51424438:return 'D';
     }
     if(n->op==GGML_OP_MUL_MAT && n->src[0]){
         const char *name=n->src[0]->name;
         if(strstr(name,"output.weight") && n->ne[0]>32000)return 'V';
         if(strstr(name,"attn_qkv") || strstr(name,"attn_gate"))return 'Q';
         if(strstr(name,"ssm_out"))return 'S';
+        if(getenv("PHONE_TIMELINE_ALL")){
+            if(strstr(name,"shexp"))return 'X';
+            if(getenv("PHONE_TIMELINE_NAMES")){
+                // one letter per distinct weight-name stem (text before the first '.' after "blk.N.")
+                static char stems[26][48];static int nstems=0;
+                const char *stem=name;if(!strncmp(stem,"blk.",4)){stem=strchr(stem+4,'.');stem=stem?stem+1:name;}
+                char key[48];snprintf(key,sizeof(key),"%s",stem);{char *dot=strchr(key,'.');if(dot)*dot=0;}
+                for(int i=0;i<nstems;++i)if(!strcmp(stems[i],key))return 'a'+i;
+                if(nstems<26){snprintf(stems[nstems],48,"%s",key);printf("timeline_name %c=%s\n",'a'+nstems,key);return 'a'+nstems++;}
+            }
+            return 'M';
+        }
+    }
+    if(getenv("PHONE_TIMELINE_ALL")){
+        if(n->op==GGML_OP_CUSTOM)return 'Y';
+        if(n->op==GGML_OP_RMS_NORM || n->op==GGML_OP_NORM)return 'N';
+        if(!strcmp(ggml_op_name(n->op),"DSV4_HC_POST"))return 'P';
     }
     return 0;
 }
@@ -1407,6 +1425,21 @@ static enum ggml_status phone_pipeline_graph(ggml_metal_t ctx,struct ggml_cgraph
         if(ctx->phone_compile)dispatch_group_wait(ctx->phone_compile,DISPATCH_TIME_FOREVER);
         phone_init_routing(ctx,device);
         int64_t graph_start=ggml_time_us();
+        if(getenv("PHONE_DUMP_NODES") && gf->n_nodes>0){
+            static unsigned dumped=0;
+            const struct ggml_tensor *last=gf->nodes[gf->n_nodes-1];
+            const unsigned key=1u<<(unsigned)(gf->n_nodes>0 && gf->nodes[0]->src[1]?gf->nodes[0]->src[1]->ne[1]%16:0);
+            (void)last;
+            static int large=0;
+            if(gf->n_nodes>1000 && ++large==atoi(getenv("PHONE_DUMP_NODES"))){
+                dumped|=key;
+                for(int j=0;j<gf->n_nodes;++j){
+                    const struct ggml_tensor *v=gf->nodes[j];
+                    printf("graph_node %d op=%s name=%s ne=%lld,%lld,%lld tag=%x\n",j,ggml_op_desc(v),v->name,
+                           (long long)v->ne[0],(long long)v->ne[1],(long long)v->ne[2],(unsigned)v->op_params[GGML_MAX_OP_PARAMS/4-1]);
+                }
+            }
+        }
         int segment=getenv("PHONE_SEGMENT")?atoi(getenv("PHONE_SEGMENT")):0;
         const char *first_segment_setting=getenv("PHONE_FIRST_SEGMENT");
         int first_segment=first_segment_setting?atoi(first_segment_setting):segment;
@@ -2266,7 +2299,18 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-            const int n_nodes_chunk = 256;
+            // PHONE_DRAFT_PROFILE=1: time every fused op of graphs with a TOP_K node (the DFlash draft)
+            // in its own command buffer, and print per-op GPU ms averaged over 40 such graphs.
+            static NSMutableDictionary *prof_ms=nil;static int prof_graphs=0;
+            bool prof=false;
+            if(getenv("PHONE_DRAFT_PROFILE"))for(int k=0;k<gf->n_nodes;++k)if(gf->nodes[k]->op==GGML_OP_TOP_K){prof=true;break;}
+            if(prof && !prof_ms)prof_ms=[[NSMutableDictionary alloc] init];
+            // PHONE_DRAFT_GPU_TIME=1: sum the GPU time of the draft graph's command buffers (no serialization).
+            static double gpu_ms_total=0;static int gpu_graphs=0;
+            bool gpu_time=false;
+            if(getenv("PHONE_DRAFT_GPU_TIME"))for(int k=0;k<gf->n_nodes;++k)if(gf->nodes[k]->op==GGML_OP_TOP_K){gpu_time=true;break;}
+            if(gpu_time && ++gpu_graphs%50==0)printf("draft_gpu graphs=%d gpu_ms_per_graph=%.2f nodes=%d\n",gpu_graphs,gpu_ms_total/(gpu_graphs-1),gf->n_nodes);
+            const int n_nodes_chunk = prof ? 1 : 256;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
@@ -2294,7 +2338,18 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_free(ctx_op);
 
+                if(gpu_time)[cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> b){gpu_ms_total+=(b.GPUEndTime-b.GPUStartTime)*1000.0;}];
                 [cmd_buf commit];
+
+                if(prof){
+                    [cmd_buf waitUntilCompleted];
+                    const struct ggml_tensor *head=gf->nodes[i0];
+                    char key[160];const char *w=head->src[0]?head->src[0]->name:"";
+                    if(!strncmp(w,"blk.",4)){const char *dot=strchr(w+4,'.');if(dot)w=dot+1;}
+                    snprintf(key,sizeof(key),"%s n=%d %s ne=%lld,%lld",ggml_op_desc(head),i1-i0,w,(long long)head->ne[0],(long long)head->ne[1]);
+                    NSString *k=[NSString stringWithUTF8String:key];
+                    prof_ms[k]=@([prof_ms[k] doubleValue]+(cmd_buf.GPUEndTime-cmd_buf.GPUStartTime)*1000.0);
+                }
 
                 // checked and released by ggml_metal_synchronize
                 [ctx->cmd_bufs_ext addObject:cmd_buf];
@@ -2302,6 +2357,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ctx->cmd_buf_last = cmd_buf;
 
                 i0 = i1;
+            }
+            if(prof && ++prof_graphs==40){
+                double total=0;for(NSString *k in prof_ms)total+=[prof_ms[k] doubleValue];
+                NSArray *keys=[prof_ms keysSortedByValueUsingComparator:^NSComparisonResult(id a,id b){return [b compare:a];}];
+                printf("draft_profile graphs=%d total_ms_per_graph=%.2f\n",prof_graphs,total/prof_graphs);
+                for(NSString *k in keys)printf("draft_profile %7.3f ms %s\n",[prof_ms[k] doubleValue]/prof_graphs,k.UTF8String);
             }
 
             return GGML_STATUS_SUCCESS;

@@ -134,6 +134,9 @@ if (GGML_METAL_EMBED_LIBRARY)
             COMMAND echo .incbin "\"${EMBED}\""                                  >> "${ASM}"
             COMMAND echo ".globl _ggml_metallib_${kind_sym}_end"                 >> "${ASM}"
             COMMAND echo "_ggml_metallib_${kind_sym}_end:"                       >> "${ASM}"
+            # Compiler caches (sccache/ccache) key on this file's text, not on the
+            # .incbin target: stamp it with the source hash so kernel edits invalidate them.
+            COMMAND sh -c "printf '// source %s\\n' \"$(shasum -a 256 < \"$0\")\" >> \"$1\"" "${EMBED}" "${ASM}"
             DEPENDS ${HEADERS_FOR_SRC} ../ggml-common.h ggml-metal-impl.h
                     kernels/${kind}.metal
             COMMENT "Generate embedded Metal library for ${kind}"

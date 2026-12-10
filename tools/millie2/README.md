@@ -45,10 +45,15 @@ Download [Millie 2 Flash Preview from Hugging Face](https://huggingface.co/llmsf
 `Millie-2-Flash-preview` GGUF shards and `flash-router.bin`. The first shard
 contains the tokenizer. For API requests, use `millie-2-flash-preview` as
 the model ID. The model accepts up to 1,048,576 tokens including the requested
-output. Generation uses the trained lookahead router with 64 eligible experts per layer,
-a +0.5 residency bias and zero exceptions. On iPhones with 7 GB to under 9 GB
-of physical memory, the eligible set is 48. Below 7 GB, it is 24 with a +1.5
-bias and one cold-expert exception. Apple Metal streams older attention blocks from disk. Linux and Windows use native attention with Q8 keys and values. Memory requirements increase with prompt length on these platforms. The desktop launcher accepts `--context` on Linux and Windows to set a smaller limit.
+output. The trained lookahead router defaults to 64 eligible experts per layer,
+a +0.5 residency bias, and zero exceptions. iPhones with 7 GB to under 9 GB
+of physical memory use 32 eligible experts per layer, 40 physical weight slots,
+a +1.5 bias, and one cold-expert exception. Below 7 GB, the eligible set is 24
+with a +1.5 bias and one cold-expert exception. Apple Metal streams older
+attention blocks from disk. Linux and Windows use native attention with Q8 keys
+and values. Memory requirements increase with prompt length on these
+platforms. The desktop launcher accepts `--context` on Linux and Windows to
+set a smaller limit.
 
 The server caches the system prefix and conversation prefix. Clients can
 supply a stable `conversation_id` to retain separate conversations across
@@ -73,7 +78,11 @@ Start Millie 2 Flash Preview from a macOS runtime installation with
 bin/millie-chat /path/to/Millie-2-Flash-preview
 ```
 
-The model uses the BF16 hyperconnection weights from the published model. On macOS, pass `--flash-hc q8` to select Q8. The runtime keeps a separate prefix cache for each precision. `GET /props` reports the active precision under `runtime.hyperconnection_precision`.
+The macOS runtime uses **Q8_0 hyperconnections** by default. Pass
+`--flash-hc bf16` to use the published BF16 hyperconnection weights, or
+`--flash-hc q8` to select Q8_0 explicitly. Both options use the same GGUF
+shards. The runtime keeps a separate prefix cache for each precision.
+`GET /props` reports the active setting under `runtime.hyperconnection_precision`.
 
 On Apple Silicon, set `MILLIE_FLASH_WIDE_PREFILL=1` with the Q8
 hyperconnection setting to process larger prompt batches. The runtime uses a
@@ -81,12 +90,12 @@ separate prefix cache for this prefill profile.
 
 Flash Preview also supports opt-in DFlash2 on Apple devices. Set `DF_MODEL`
 to a compatible DFlash2 GGUF before loading Flash Preview. The draft weights
-are separate from the eight target shards. To use both options on macOS,
-start the Q8 runtime with the following command.
+are separate from the eight target shards. To enable DFlash2 and wider prefill
+with the default Q8_0 hyperconnections on macOS, run
 
 ```sh
 DF_MODEL=/path/to/dflash2-q8.gguf MILLIE_FLASH_WIDE_PREFILL=1 \
-  bin/millie-chat --flash-hc q8 /path/to/Millie-2-Flash-preview
+  bin/millie-chat /path/to/Millie-2-Flash-preview
 ```
 
 DFlash defaults to four proposals per round. Set

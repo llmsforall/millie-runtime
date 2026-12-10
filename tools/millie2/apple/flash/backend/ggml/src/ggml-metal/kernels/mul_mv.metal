@@ -2778,7 +2778,7 @@ kernel void phone_row_pack_down(device const uchar *w,device const float *x,devi
     for(ushort offset=8;offset;offset/=2)acc+=simd_shuffle_xor(acc,offset);
     if(!local)*(device pack*)(out+slot*s[6]+row)=acc;
 }
-template<int WIDTH,int R,bool SCALAR,bool REORDER=false,bool WORD=false>
+template<int WIDTH,int R,bool SCALAR,bool REORDER=false,bool WORD=false,bool FIVE=false>
 kernel void phone_down_strip(device const uchar *w,device const float *x,device const uint *map,device float *out,
         constant uint *s,uint2 tile[[threadgroup_position_in_grid]],ushort lane[[thread_index_in_simdgroup]],
         ushort sg[[simdgroup_index_in_threadgroup]],uint2 threads[[threads_per_threadgroup]],constant uint &stripe,uint2 grid[[threadgroups_per_grid]]){
@@ -2799,6 +2799,7 @@ kernel void phone_down_strip(device const uchar *w,device const float *x,device 
         case 2:phone_down_strip_calc<2,WIDTH,R,WORD>(bank,x,out,s,item.y,row,lane);break;
         case 3:phone_down_strip_calc<3,WIDTH,R,WORD>(bank,x,out,s,item.y,row,lane);break;
         case 4:phone_down_strip_calc<4,WIDTH,R,WORD>(bank,x,out,s,item.y,row,lane);break;
+        case 5:if constexpr(FIVE)phone_down_strip_calc<5,WIDTH,R,WORD>(bank,x,out,s,item.y,row,lane);break;
     }
 }
 typedef decltype(phone_down_strip<8,2,true>) phone_down_strip_t;
@@ -2818,6 +2819,12 @@ template [[host_name("phone_down_strip_4_16_2")]] kernel phone_down_strip_t phon
 template [[host_name("phone_down_strip_4_16_4")]] kernel phone_down_strip_t phone_down_strip<16,4,false>;
 template [[host_name("phone_down_strip_4_32_2")]] kernel phone_down_strip_t phone_down_strip<32,2,false>;
 template [[host_name("phone_down_strip_4_32_4")]] kernel phone_down_strip_t phone_down_strip<32,4,false>;
+// Five-position verify blocks: an expert can repeat at all five positions. Separate instances keep
+// the five-repeat path from raising register allocation in the four-position kernels.
+template [[host_name("phone_down_strip_5_8_2")]] kernel phone_down_strip_t phone_down_strip<8,2,false,false,false,true>;
+template [[host_name("phone_down_strip_5_16_2")]] kernel phone_down_strip_t phone_down_strip<16,2,false,false,false,true>;
+template [[host_name("phone_down_strip_5_16_4")]] kernel phone_down_strip_t phone_down_strip<16,4,false,false,false,true>;
+template [[host_name("phone_down_strip_5_32_2")]] kernel phone_down_strip_t phone_down_strip<32,2,false,false,false,true>;
 template<int WIDTH,bool SCALAR,bool SIGNED=false>
 kernel void phone_warp_down(device const uchar *w,device const float *x,device const uint *map,device float *out,
         constant uint *s,uint2 tile[[threadgroup_position_in_grid]],ushort lane[[thread_index_in_simdgroup]],
@@ -8676,3 +8683,520 @@ kernel void phone_fixed_native_projection(device const block_q4_0 *w,device cons
 }
 template [[host_name("phone_fixed_projection_64")]] kernel decltype(phone_fixed_native_projection<64>) phone_fixed_native_projection<64>;
 template [[host_name("phone_fixed_projection_128")]] kernel decltype(phone_fixed_native_projection<64>) phone_fixed_native_projection<128>;
+
+// Hyperconnection down-projection for a few positions. The 8192-wide input is
+// split across a 1024-thread group: each thread keeps 8 values of every
+// position in registers (one quarter of a Q8_0 block) and streams `rows`
+// output rows, so the input is read once per group instead of once per output
+// row. Per-row partial sums reduce through SIMD sums and threadgroup memory.
+template<int nt,int rows>
+kernel void phone_q8_hcd_ksplit(device const block_q8_0 *down,device const float4 *input,
+        device const block_q8_0 *inject,device float *out,constant uint &total,
+        uint group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
+        ushort simd [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]){
+    threadgroup float partial[rows*nt*32];
+    const uint block=tid/4,piece=tid%4;
+    float4 xa[nt],xb[nt];
+    FOR_UNROLL(int t=0;t<nt;++t){
+        xa[t]=input[t*2048+block*8+2*piece];
+        xb[t]=input[t*2048+block*8+2*piece+1];
+    }
+    const uint first=group*rows;
+    for(int r=0;r<rows;++r){
+        const uint row=min(first+r,total-1);
+        device const block_q8_0 &w=(row<256?down+row*256:inject+(row-256)*256)[block];
+        const float d=float(w.d);
+        const float4 qa=float4(char4(*((device const packed_char4 *)(w.qs+8*piece))));
+        const float4 qb=float4(char4(*((device const packed_char4 *)(w.qs+8*piece+4))));
+        FOR_UNROLL(int t=0;t<nt;++t){
+            const float v=simd_sum((dot(qa,xa[t])+dot(qb,xb[t]))*d);
+            if(lane==0)partial[(r*nt+t)*32+simd]=v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(tid<rows*nt){
+        const uint r=tid/nt,t=tid%nt,row=first+r;
+        if(row<total){
+            float s=0;
+            for(int i=0;i<32;++i)s+=partial[tid*32+i];
+            const float v=.25f*s;
+            if(row<256)out[t*256+row]=v/(1.f+exp(-v));
+            else out[nt*256+4*t+row-256]=v;
+        }
+    }
+}
+// Paired form: groups [0, split) project the actual residual through `down` (+ `inject` rows),
+// the rest project the forecast residual through the next layer's `ahead` matrix, in one dispatch.
+// Output matches the paired CPU op: actual at [0, 260*nt), forecast SiLU rows at 260*nt + t*256.
+template<int nt,int rows>
+kernel void phone_q8_pair_ksplit(device const block_q8_0 *down,device const float4 *actual,
+        device const block_q8_0 *ahead,device const float4 *forecast,device const block_q8_0 *inject,
+        device float *out,constant uint &split,
+        uint group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
+        ushort simd [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]){
+    threadgroup float partial[rows*nt*32];
+    const bool second=group>=split;
+    const uint total=second?256:260,first=(second?group-split:group)*rows;
+    device const float4 *input=second?forecast:actual;
+    device const block_q8_0 *weights=second?ahead:down;
+    const uint block=tid/4,piece=tid%4;
+    float4 xa[nt],xb[nt];
+    FOR_UNROLL(int t=0;t<nt;++t){
+        xa[t]=input[t*2048+block*8+2*piece];
+        xb[t]=input[t*2048+block*8+2*piece+1];
+    }
+    for(int r=0;r<rows;++r){
+        const uint row=min(first+r,total-1);
+        device const block_q8_0 &w=(row<256?weights+row*256:inject+(row-256)*256)[block];
+        const float d=float(w.d);
+        const float4 qa=float4(char4(*((device const packed_char4 *)(w.qs+8*piece))));
+        const float4 qb=float4(char4(*((device const packed_char4 *)(w.qs+8*piece+4))));
+        FOR_UNROLL(int t=0;t<nt;++t){
+            const float v=simd_sum((dot(qa,xa[t])+dot(qb,xb[t]))*d);
+            if(lane==0)partial[(r*nt+t)*32+simd]=v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(tid<rows*nt){
+        const uint r=tid/nt,t=tid%nt,row=first+r;
+        if(row<total){
+            float s=0;
+            for(int i=0;i<32;++i)s+=partial[tid*32+i];
+            const float v=.25f*s;
+            if(second)out[260*nt+t*256+row]=v/(1.f+exp(-v));
+            else if(row<256)out[t*256+row]=v/(1.f+exp(-v));
+            else out[nt*256+4*t+row-256]=v;
+        }
+    }
+}
+// Wide-lane hc down-projection (PHONE_HC_WIDE): 512 threads, each lane owns 16 consecutive input
+// columns of every position as half in registers, so a (row, position) needs 16 SIMD sums instead
+// of 32 and a row's weights load as one 16-byte read per lane. Isolated (260 x 8192 Q8_0, nt 5):
+// 0.050 ms against 0.073 ms for phone_q8_hcd_ksplit.
+template<int nt,int rows>
+inline void phone_q8_hcd_w_rows(device const block_q8_0 *weights,device const block_q8_0 *inject,
+        thread const half4 (&x)[nt][4],uint first,uint total,uint block,uint off,
+        threadgroup float *partial,ushort simd,ushort lane){
+    for(int r=0;r<rows;++r){
+        const uint row=min(first+r,total-1);
+        device const block_q8_0 &w=(row<256?weights+row*256:inject+(row-256)*256)[block];
+        const float d=float(w.d);
+        float acc[nt]={};
+        FOR_UNROLL(int c=0;c<4;++c){
+            const float4 q=float4(char4(*((device const packed_char4 *)(w.qs+off+4*c))));
+            FOR_UNROLL(int t=0;t<nt;++t)acc[t]+=dot(q,float4(x[t][c]));
+        }
+        FOR_UNROLL(int t=0;t<nt;++t){
+            const float v=simd_sum(acc[t]*d);
+            if(lane==0)partial[(r*nt+t)*16+simd]=v;
+        }
+    }
+}
+template<int nt>
+kernel void phone_q8_hcd_w(device const block_q8_0 *down,device const float4 *input,
+        device const block_q8_0 *inject,device float *out,constant uint &total,
+        uint group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
+        ushort simd [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]){
+    threadgroup float partial[10*nt*16];
+    const uint col0=tid*16,block=col0/32,off=col0%32;
+    half4 x[nt][4];
+    FOR_UNROLL(int t=0;t<nt;++t)FOR_UNROLL(int c=0;c<4;++c)x[t][c]=half4(input[t*2048+col0/4+c]);
+    const uint first=group*10;
+    phone_q8_hcd_w_rows<nt,10>(down,inject,x,first,total,block,off,partial,simd,lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(tid<10*nt){
+        const uint r=tid/nt,t=tid%nt,row=first+r;
+        if(row<total){
+            float s=0;
+            FOR_UNROLL(int i=0;i<16;++i)s+=partial[tid*16+i];
+            const float v=.25f*s;
+            if(row<256)out[t*256+row]=v/(1.f+exp(-v));
+            else out[nt*256+4*t+row-256]=v;
+        }
+    }
+}
+template<int nt>
+kernel void phone_q8_pair_w(device const block_q8_0 *down,device const float4 *actual,
+        device const block_q8_0 *ahead,device const float4 *forecast,device const block_q8_0 *inject,
+        device float *out,constant uint &split,
+        uint group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
+        ushort simd [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]){
+    threadgroup float partial[10*nt*16];
+    const bool second=group>=split;
+    const uint total=second?256:260,first=(second?group-split:group)*10;
+    device const float4 *input=second?forecast:actual;
+    const uint col0=tid*16,block=col0/32,off=col0%32;
+    half4 x[nt][4];
+    FOR_UNROLL(int t=0;t<nt;++t)FOR_UNROLL(int c=0;c<4;++c)x[t][c]=half4(input[t*2048+col0/4+c]);
+    phone_q8_hcd_w_rows<nt,10>(second?ahead:down,inject,x,first,total,block,off,partial,simd,lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(tid<10*nt){
+        const uint r=tid/nt,t=tid%nt,row=first+r;
+        if(row<total){
+            float s=0;
+            FOR_UNROLL(int i=0;i<16;++i)s+=partial[tid*16+i];
+            const float v=.25f*s;
+            if(second)out[260*nt+t*256+row]=v/(1.f+exp(-v));
+            else if(row<256)out[t*256+row]=v/(1.f+exp(-v));
+            else out[nt*256+4*t+row-256]=v;
+        }
+    }
+}
+typedef decltype(phone_q8_hcd_w<4>) phone_q8_hcd_w_t;
+template [[host_name("phone_q8_hcd_w_1")]] kernel phone_q8_hcd_w_t phone_q8_hcd_w<1>;
+template [[host_name("phone_q8_hcd_w_3")]] kernel phone_q8_hcd_w_t phone_q8_hcd_w<3>;
+template [[host_name("phone_q8_hcd_w_4")]] kernel phone_q8_hcd_w_t phone_q8_hcd_w<4>;
+template [[host_name("phone_q8_hcd_w_5")]] kernel phone_q8_hcd_w_t phone_q8_hcd_w<5>;
+typedef decltype(phone_q8_pair_w<4>) phone_q8_pair_w_t;
+template [[host_name("phone_q8_pair_w_1")]] kernel phone_q8_pair_w_t phone_q8_pair_w<1>;
+template [[host_name("phone_q8_pair_w_3")]] kernel phone_q8_pair_w_t phone_q8_pair_w<3>;
+template [[host_name("phone_q8_pair_w_4")]] kernel phone_q8_pair_w_t phone_q8_pair_w<4>;
+template [[host_name("phone_q8_pair_w_5")]] kernel phone_q8_pair_w_t phone_q8_pair_w<5>;
+typedef decltype(phone_q8_pair_ksplit<4,10>) phone_q8_pair_ksplit_t;
+template [[host_name("phone_q8_pair_ksplit_1_10")]] kernel phone_q8_pair_ksplit_t phone_q8_pair_ksplit<1,10>;
+template [[host_name("phone_q8_pair_ksplit_3_10")]] kernel phone_q8_pair_ksplit_t phone_q8_pair_ksplit<3,10>;
+template [[host_name("phone_q8_pair_ksplit_4_10")]] kernel phone_q8_pair_ksplit_t phone_q8_pair_ksplit<4,10>;
+template [[host_name("phone_q8_pair_ksplit_5_10")]] kernel phone_q8_pair_ksplit_t phone_q8_pair_ksplit<5,10>;
+typedef decltype(phone_q8_hcd_ksplit<4,10>) phone_q8_hcd_ksplit_t;
+template [[host_name("phone_q8_hcd_ksplit_1_10")]] kernel phone_q8_hcd_ksplit_t phone_q8_hcd_ksplit<1,10>;
+template [[host_name("phone_q8_hcd_ksplit_3_10")]] kernel phone_q8_hcd_ksplit_t phone_q8_hcd_ksplit<3,10>;
+template [[host_name("phone_q8_hcd_ksplit_4_5")]] kernel phone_q8_hcd_ksplit_t phone_q8_hcd_ksplit<4,5>;
+template [[host_name("phone_q8_hcd_ksplit_4_10")]] kernel phone_q8_hcd_ksplit_t phone_q8_hcd_ksplit<4,10>;
+template [[host_name("phone_q8_hcd_ksplit_4_20")]] kernel phone_q8_hcd_ksplit_t phone_q8_hcd_ksplit<4,20>;
+template [[host_name("phone_q8_hcd_ksplit_5_10")]] kernel phone_q8_hcd_ksplit_t phone_q8_hcd_ksplit<5,10>;
+
+// Hyperconnection mix. One thread owns a (row, stream) channel and computes its
+// full 256-wide gate dot for every position, with `lo` staged once in
+// threadgroup memory. The four streams of a row are adjacent lanes and combine
+// with two xor shuffles; no per-dot SIMD reductions are needed.
+template<int nt>
+kernel void phone_q8_hc_channel(device const block_q8_0 *weights,device const float4 *lo,
+        device const float *normalized,device float *out,
+        uint group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]]){
+    threadgroup float4 staged[nt*64];
+    for(uint i=tid;i<nt*64;i+=256)staged[i]=lo[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row=group*64+tid/4,stream=tid%4,channel=stream*2048+row;
+    device const block_q8_0 *w=weights+channel*8;
+    float score[nt]={};
+    FOR_UNROLL(int b=0;b<8;++b){
+        float part[nt]={};
+        FOR_UNROLL(int p=0;p<8;++p){
+            const float4 q=float4(char4(*((device const packed_char4 *)(w[b].qs+4*p))));
+            FOR_UNROLL(int t=0;t<nt;++t)part[t]+=dot(q,staged[t*64+b*8+p]);
+        }
+        const float d=float(w[b].d);
+        FOR_UNROLL(int t=0;t<nt;++t)score[t]+=part[t]*d;
+    }
+    FOR_UNROLL(int t=0;t<nt;++t){
+        float v=normalized[8192*t+channel]/(1.f+exp(-score[t]));
+        v+=simd_shuffle_xor(v,1);
+        v+=simd_shuffle_xor(v,2);
+        if(stream==0)out[t*2048+row]=v*.25f;
+    }
+}
+typedef decltype(phone_q8_hc_channel<4>) phone_q8_hc_channel_t;
+template [[host_name("phone_q8_hc_channel_1")]] kernel phone_q8_hc_channel_t phone_q8_hc_channel<1>;
+template [[host_name("phone_q8_hc_channel_3")]] kernel phone_q8_hc_channel_t phone_q8_hc_channel<3>;
+template [[host_name("phone_q8_hc_channel_4")]] kernel phone_q8_hc_channel_t phone_q8_hc_channel<4>;
+template [[host_name("phone_q8_hc_channel_5")]] kernel phone_q8_hc_channel_t phone_q8_hc_channel<5>;
+
+// Hyperconnection mix with coalesced weights: a SIMD group owns `rows`
+// consecutive output rows, lanes read contiguous bytes of each channel as in
+// phone_q8_hc_mix, and `lo` is loaded into registers once per SIMD group
+// instead of once per (row, stream), cutting activation traffic by 4*rows.
+template<int nt,int rows>
+kernel void phone_q8_hc_rows(device const block_q8_0 *weights,device const float4 *lo,
+        device const float *normalized,device float *out,
+        uint group [[threadgroup_position_in_grid]],
+        ushort simd [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]){
+    const uint block=lane/8,part=lane%8;
+    float4 xl[nt],xh[nt];
+    FOR_UNROLL(int t=0;t<nt;++t){xl[t]=lo[t*64+lane];xh[t]=lo[t*64+32+lane];}
+    const uint first=(group*8+simd)*rows;
+    for(int r=0;r<rows;++r){
+        const uint row=first+r;
+        float mixed[nt]={};
+        FOR_UNROLL(int stream=0;stream<4;++stream){
+            const uint channel=stream*2048+row;
+            device const block_q8_0 *w=weights+channel*8+block;
+            const float4 low=float4(char4(*((device const packed_char4 *)(w[0].qs+4*part))));
+            const float4 high=float4(char4(*((device const packed_char4 *)(w[4].qs+4*part))));
+            const float dl=float(w[0].d),dh=float(w[4].d);
+            FOR_UNROLL(int t=0;t<nt;++t){
+                const float score=simd_sum(dot(low,xl[t])*dl+dot(high,xh[t])*dh);
+                mixed[t]+=normalized[8192*t+channel]/(1.f+exp(-score));
+            }
+        }
+        if(lane==0)FOR_UNROLL(int t=0;t<nt;++t)out[t*2048+row]=mixed[t]*.25f;
+    }
+}
+typedef decltype(phone_q8_hc_rows<4,4>) phone_q8_hc_rows_t;
+template [[host_name("phone_q8_hc_rows_1_2")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<1,2>;
+template [[host_name("phone_q8_hc_rows_1_4")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<1,4>;
+template [[host_name("phone_q8_hc_rows_3_4")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<3,4>;
+template [[host_name("phone_q8_hc_rows_4_2")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<4,2>;
+template [[host_name("phone_q8_hc_rows_4_4")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<4,4>;
+template [[host_name("phone_q8_hc_rows_4_8")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<4,8>;
+template [[host_name("phone_q8_hc_rows_5_4")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<5,4>;
+
+// Output head for a few positions: Q4_0 weights [k, rows] times nt f32 columns.
+// Each SIMD group owns NR0 consecutive rows; lane pairs split a block in halves as in
+// ggml's q4_0 matvec, and all nt activation columns stay in registers so every weight
+// byte is read once per dispatch instead of once per column.
+template<int nt,int NR0>
+kernel void phone_q4_head(device const block_q4_0 *weights,device const float *x,device float *out,
+        constant int4 &shape,
+        uint group [[threadgroup_position_in_grid]],ushort sgs [[simdgroups_per_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]){
+    const int k=shape.x,rows=shape.y,blocks=k/32;
+    const int first=(int(group)*sgs+sg)*NR0;
+    if(first>=rows)return;
+    const short ix=lane/2,il=(lane%2)*8;
+    float sum[NR0][nt]={};
+    for(int ib=ix;ib<blocks;ib+=16){
+        float yl[nt][16];float sumy[nt];
+        FOR_UNROLL(int t=0;t<nt;++t){
+            device const float *yb=x+t*k+ib*32+il;
+            float s=0;
+            FOR_UNROLL(int i=0;i<8;i+=2){
+                s+=yb[i]+yb[i+1]+yb[i+16]+yb[i+17];
+                yl[t][i]=yb[i];yl[t][i+1]=yb[i+1]/256.f;
+                yl[t][i+8]=yb[i+16]/16.f;yl[t][i+9]=yb[i+17]/4096.f;
+            }
+            sumy[t]=s;
+        }
+        FOR_UNROLL(int r=0;r<NR0;++r){
+            const int row=min(first+r,rows-1);
+            device const block_q4_0 &b=weights[size_t(row)*blocks+ib];
+            device const ushort *qs=(device const ushort *)b.qs+il/2;
+            const float d=float(b.d);
+            ushort q[4];FOR_UNROLL(int i=0;i<4;++i)q[i]=qs[i];
+            FOR_UNROLL(int t=0;t<nt;++t){
+                float a0=0,a1=0;
+                FOR_UNROLL(int i=0;i<8;i+=2){
+                    a0+=yl[t][i]*(q[i/2]&0x000F)+yl[t][i+1]*(q[i/2]&0x0F00);
+                    a1+=yl[t][i+8]*(q[i/2]&0x00F0)+yl[t][i+9]*(q[i/2]&0xF000);
+                }
+                sum[r][t]+=d*(sumy[t]*-8.f+a0+a1);
+            }
+        }
+    }
+    FOR_UNROLL(int r=0;r<NR0;++r)FOR_UNROLL(int t=0;t<nt;++t){
+        const float v=simd_sum(sum[r][t]);
+        if(lane==0 && first+r<rows)out[size_t(t)*rows+first+r]=v;
+    }
+}
+typedef decltype(phone_q4_head<4,4>) phone_q4_head_t;
+template [[host_name("phone_q4_head_1_4")]] kernel phone_q4_head_t phone_q4_head<1,4>;
+template [[host_name("phone_q4_head_3_4")]] kernel phone_q4_head_t phone_q4_head<3,4>;
+template [[host_name("phone_q4_head_4_2")]] kernel phone_q4_head_t phone_q4_head<4,2>;
+template [[host_name("phone_q4_head_4_4")]] kernel phone_q4_head_t phone_q4_head<4,4>;
+template [[host_name("phone_q4_head_4_8")]] kernel phone_q4_head_t phone_q4_head<4,8>;
+template [[host_name("phone_q4_head_5_4")]] kernel phone_q4_head_t phone_q4_head<5,4>;
+
+// Output head, K split across the threadgroup's SIMD groups: lane pairs own one Q4_0
+// block of K (4 SIMD groups x 16 blocks = 2048), so each lane loads its 16 activations of
+// every column once and keeps them in registers for all the rows the threadgroup covers.
+// 32/nt rows are accumulated at a time; a butterfly transpose leaves lane i with the
+// full SIMD-group sum of value i in 31 shuffles, and SIMD group 0 adds the K slices.
+template<int nt>
+kernel void phone_q4_head_k(device const block_q4_0 *weights,device const float *x,device float *out,
+        constant int4 &shape,threadgroup float *partial [[threadgroup(0)]],
+        uint group [[threadgroup_position_in_grid]],ushort sgs [[simdgroups_per_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]){
+    constexpr int R=32/nt;
+    const int k=shape.x,rows=shape.y,per=shape.z,blocks=k/32;
+    const int ib=sg*16+lane/2;const short il=(lane%2)*8;
+    float yl[nt][16],sumy[nt];
+    FOR_UNROLL(int t=0;t<nt;++t){
+        device const float *yb=x+t*k+ib*32+il;
+        float s=0;
+        FOR_UNROLL(int i=0;i<8;i+=2){
+            s+=yb[i]+yb[i+1]+yb[i+16]+yb[i+17];
+            yl[t][i]=yb[i];yl[t][i+1]=yb[i+1]/256.f;
+            yl[t][i+8]=yb[i+16]/16.f;yl[t][i+9]=yb[i+17]/4096.f;
+        }
+        sumy[t]=-8.f*s;
+    }
+    const int first=int(group)*per,last=min(first+per,rows);
+    for(int base=first;base<last;base+=R){
+        float v[32];
+        FOR_UNROLL(int r=0;r<R;++r){
+            const int row=min(base+r,rows-1);
+            device const block_q4_0 &b=weights[size_t(row)*blocks+ib];
+            device const ushort *qs=(device const ushort *)b.qs+il/2;
+            const float d=float(b.d);
+            float lo[8],hi[8];
+            FOR_UNROLL(int i=0;i<4;++i){
+                const ushort q=qs[i];
+                lo[2*i]=q&0x000F;lo[2*i+1]=q&0x0F00;hi[2*i]=q&0x00F0;hi[2*i+1]=q&0xF000;
+            }
+            FOR_UNROLL(int t=0;t<nt;++t){
+                float a=sumy[t];
+                FOR_UNROLL(int i=0;i<8;++i)a+=yl[t][(i/2)*2+(i%2)]*lo[i]+yl[t][(i/2)*2+(i%2)+8]*hi[i];
+                v[r*nt+t]=d*a;
+            }
+        }
+        FOR_UNROLL(int s=16;s>=1;s/=2){
+            const bool upper=lane&s;
+            FOR_UNROLL(int i=0;i<s;++i){
+                const float keep=upper?v[i+s]:v[i],send=upper?v[i]:v[i+s];
+                v[i]=keep+simd_shuffle_xor(send,ushort(s));
+            }
+        }
+        partial[sg*32+lane]=v[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(sg==0){
+            float total=0;for(int s=0;s<sgs;++s)total+=partial[s*32+lane];
+            const int row=base+lane/nt,t=lane%nt;
+            if(row<last)out[size_t(t)*rows+row]=total;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+typedef decltype(phone_q4_head_k<4>) phone_q4_head_k_t;
+template [[host_name("phone_q4_head_k_1")]] kernel phone_q4_head_k_t phone_q4_head_k<1>;
+template [[host_name("phone_q4_head_k_2")]] kernel phone_q4_head_k_t phone_q4_head_k<2>;
+template [[host_name("phone_q4_head_k_4")]] kernel phone_q4_head_k_t phone_q4_head_k<4>;
+
+// Output head variant without the pre-scaled activation trick: each weight nibble is
+// unpacked once into centred float4s shared by every column, and activations are read
+// as raw float4s (16 per block for 4 columns), so per-block preparation is just loads.
+template<int nt,int NR0>
+kernel void phone_q4_head_v(device const block_q4_0 *weights,device const float4 *x,device float *out,
+        constant int4 &shape,
+        uint group [[threadgroup_position_in_grid]],ushort sgs [[simdgroups_per_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]){
+    const int k=shape.x,rows=shape.y,blocks=k/32;
+    const int first=(int(group)*sgs+sg)*NR0;
+    if(first>=rows)return;
+    const short ix=lane/2,il=(lane%2)*8;
+    float sum[NR0][nt]={};
+    for(int ib=ix;ib<blocks;ib+=16){
+        float4 xl0[nt],xl1[nt],xh0[nt],xh1[nt];
+        FOR_UNROLL(int t=0;t<nt;++t){
+            const int base=(t*k+ib*32+il)/4;
+            xl0[t]=x[base];xl1[t]=x[base+1];xh0[t]=x[base+4];xh1[t]=x[base+5];
+        }
+        FOR_UNROLL(int r=0;r<NR0;++r){
+            const int row=min(first+r,rows-1);
+            device const block_q4_0 &b=weights[size_t(row)*blocks+ib];
+            device const ushort *qs=(device const ushort *)b.qs+il/2;
+            const ushort q0=qs[0],q1=qs[1],q2=qs[2],q3=qs[3];
+            const float d=float(b.d);
+            const float4 wl0=float4(q0&15,(q0>>8)&15,q1&15,(q1>>8)&15)-8.f;
+            const float4 wl1=float4(q2&15,(q2>>8)&15,q3&15,(q3>>8)&15)-8.f;
+            const float4 wh0=float4((q0>>4)&15,q0>>12,(q1>>4)&15,q1>>12)-8.f;
+            const float4 wh1=float4((q2>>4)&15,q2>>12,(q3>>4)&15,q3>>12)-8.f;
+            FOR_UNROLL(int t=0;t<nt;++t)
+                sum[r][t]+=d*(dot(wl0,xl0[t])+dot(wl1,xl1[t])+dot(wh0,xh0[t])+dot(wh1,xh1[t]));
+        }
+    }
+    FOR_UNROLL(int r=0;r<NR0;++r)FOR_UNROLL(int t=0;t<nt;++t){
+        const float v=simd_sum(sum[r][t]);
+        if(lane==0 && first+r<rows)out[size_t(t)*rows+first+r]=v;
+    }
+}
+typedef decltype(phone_q4_head_v<4,4>) phone_q4_head_v_t;
+template [[host_name("phone_q4_head_v_1_4")]] kernel phone_q4_head_v_t phone_q4_head_v<1,4>;
+template [[host_name("phone_q4_head_v_4_2")]] kernel phone_q4_head_v_t phone_q4_head_v<4,2>;
+template [[host_name("phone_q4_head_v_4_4")]] kernel phone_q4_head_v_t phone_q4_head_v<4,4>;
+template [[host_name("phone_q4_head_v_4_8")]] kernel phone_q4_head_v_t phone_q4_head_v<4,8>;
+
+// Output head for 2-5 positions with few live registers: activations stream in one float4 per
+// column at a time and the block scale folds into the dequant (w = q*d - 8d), so only
+// sum[NR0][nt] stays live across the K loop. Isolated on an iPhone 15 Pro (248320 x 2048):
+// 7.6 ms at nt=4 and 9.7 ms at nt=5, against 10.0 and 12.8 for phone_q4_head_v.
+template<int nt,int NR0>
+kernel void phone_q4_head_s(device const block_q4_0 *weights,device const float4 *x,device float *out,
+        constant int4 &shape,
+        uint group [[threadgroup_position_in_grid]],ushort sgs [[simdgroups_per_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]){
+    const int k=shape.x,rows=shape.y,blocks=k/32;
+    const int first=(int(group)*sgs+sg)*NR0;
+    if(first>=rows)return;
+    const short ix=lane/2,il=(lane%2)*8;
+    float sum[NR0][nt]={};
+    device const block_q4_0 *rp[NR0];
+    FOR_UNROLL(int r=0;r<NR0;++r)rp[r]=weights+size_t(min(first+r,rows-1))*blocks;
+    for(int ib=ix;ib<blocks;ib+=16){
+        ushort q[NR0][4];float d[NR0],m[NR0];
+        FOR_UNROLL(int r=0;r<NR0;++r){
+            device const ushort *qs=(device const ushort *)rp[r][ib].qs+il/2;
+            FOR_UNROLL(int j=0;j<4;++j)q[r][j]=qs[j];
+            d[r]=float(rp[r][ib].d);m[r]=-8.f*d[r];
+        }
+        const int base=(ib*32+il)/4;
+        FOR_UNROLL(int c=0;c<4;++c){
+            float4 xc[nt];
+            const int off=base+(c&1)+(c>>1)*4;
+            FOR_UNROLL(int t=0;t<nt;++t)xc[t]=x[t*(k/4)+off];
+            FOR_UNROLL(int r=0;r<NR0;++r){
+                const ushort a=q[r][(c&1)*2],b=q[r][(c&1)*2+1];
+                const int s=(c>>1)*4;
+                const float4 w=fma(float4((a>>s)&15,(a>>(s+8))&15,(b>>s)&15,(b>>(s+8))&15),d[r],m[r]);
+                FOR_UNROLL(int t=0;t<nt;++t)sum[r][t]+=dot(w,xc[t]);
+            }
+        }
+    }
+    FOR_UNROLL(int r=0;r<NR0;++r)FOR_UNROLL(int t=0;t<nt;++t){
+        const float v=simd_sum(sum[r][t]);
+        if(lane==0 && first+r<rows)out[size_t(t)*rows+first+r]=v;
+    }
+}
+typedef decltype(phone_q4_head_s<4,4>) phone_q4_head_s_t;
+template [[host_name("phone_q4_head_s_2_4")]] kernel phone_q4_head_s_t phone_q4_head_s<2,4>;
+template [[host_name("phone_q4_head_s_3_4")]] kernel phone_q4_head_s_t phone_q4_head_s<3,4>;
+template [[host_name("phone_q4_head_s_4_4")]] kernel phone_q4_head_s_t phone_q4_head_s<4,4>;
+template [[host_name("phone_q4_head_s_5_4")]] kernel phone_q4_head_s_t phone_q4_head_s<5,4>;
+// phone_q4_head_s with the positions staged once per threadgroup as half4 in threadgroup memory
+// (k must be 2048), so the per-row re-reads of x hit threadgroup memory rather than L1/L2.
+// Isolated on an iPhone 15 Pro (248320 x 2048): 6.6 ms at nt=4 and 7.1 ms at nt=5, against 7.7 and 9.8.
+template<int nt,int NR0>
+kernel void phone_q4_head_g(device const block_q4_0 *weights,device const float4 *x,device float *out,
+        constant int4 &shape,
+        uint group [[threadgroup_position_in_grid]],ushort sgs [[simdgroups_per_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]){
+    threadgroup half4 xs[nt*512];
+    const int k=shape.x,rows=shape.y,blocks=k/32;
+    const int tid=sg*32+lane,nthreads=sgs*32;
+    for(int i=tid;i<nt*(k/4);i+=nthreads)xs[i]=half4(x[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int first=(int(group)*sgs+sg)*NR0;
+    if(first>=rows)return;
+    const short ix=lane/2,il=(lane%2)*8;
+    float sum[NR0][nt]={};
+    device const block_q4_0 *rp[NR0];
+    FOR_UNROLL(int r=0;r<NR0;++r)rp[r]=weights+size_t(min(first+r,rows-1))*blocks;
+    for(int ib=ix;ib<blocks;ib+=16){
+        ushort q[NR0][4];float d[NR0],m[NR0];
+        FOR_UNROLL(int r=0;r<NR0;++r){
+            device const ushort *qs=(device const ushort *)rp[r][ib].qs+il/2;
+            FOR_UNROLL(int j=0;j<4;++j)q[r][j]=qs[j];
+            d[r]=float(rp[r][ib].d);m[r]=-8.f*d[r];
+        }
+        const int base=(ib*32+il)/4;
+        FOR_UNROLL(int c=0;c<4;++c){
+            float4 xc[nt];
+            const int off=base+(c&1)+(c>>1)*4;
+            FOR_UNROLL(int t=0;t<nt;++t)xc[t]=float4(xs[t*(k/4)+off]);
+            FOR_UNROLL(int r=0;r<NR0;++r){
+                const ushort a=q[r][(c&1)*2],b=q[r][(c&1)*2+1];
+                const int s=(c>>1)*4;
+                const float4 w=fma(float4((a>>s)&15,(a>>(s+8))&15,(b>>s)&15,(b>>(s+8))&15),d[r],m[r]);
+                FOR_UNROLL(int t=0;t<nt;++t)sum[r][t]+=dot(w,xc[t]);
+            }
+        }
+    }
+    FOR_UNROLL(int r=0;r<NR0;++r)FOR_UNROLL(int t=0;t<nt;++t){
+        const float v=simd_sum(sum[r][t]);
+        if(lane==0 && first+r<rows)out[size_t(t)*rows+first+r]=v;
+    }
+}
+typedef decltype(phone_q4_head_g<4,4>) phone_q4_head_g_t;
+template [[host_name("phone_q4_head_g_1_4")]] kernel phone_q4_head_g_t phone_q4_head_g<1,4>;
+template [[host_name("phone_q4_head_g_2_4")]] kernel phone_q4_head_g_t phone_q4_head_g<2,4>;
+template [[host_name("phone_q4_head_g_3_4")]] kernel phone_q4_head_g_t phone_q4_head_g<3,4>;
+template [[host_name("phone_q4_head_g_4_4")]] kernel phone_q4_head_g_t phone_q4_head_g<4,4>;
+template [[host_name("phone_q4_head_g_5_4")]] kernel phone_q4_head_g_t phone_q4_head_g<5,4>;

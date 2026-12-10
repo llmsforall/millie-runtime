@@ -7,7 +7,7 @@ The runtime also uses custom quantization formats for Millie's weights and suppo
 
 ## Millie 2
 
-[Millie 2 Flash Preview](https://huggingface.co/llmsforall/Millie-2-Flash-Preview-2026-12-05) runs on Apple Silicon, iPhone, Linux x86-64 and Windows x86-64. Use the eight published GGUF shards and the trained lookahead router. The runtime supports persistent Q8 KV caching. Apple devices use streamed attention and the Linux and Windows backends use native attention. See the [Millie 2 Flash Preview instructions](tools/millie2/README.md#millie-2-flash-preview).
+[Millie 2 Flash Preview](https://huggingface.co/llmsforall/Millie-2-Flash-Preview-2026-12-05) runs on Apple Silicon, iPhone, Linux x86-64 and Windows x86-64. Use the eight published GGUF shards and the trained lookahead router. The macOS runtime defaults to Q8_0 hyperconnections. The runtime supports persistent Q8 KV caching. Apple devices use streamed attention and the Linux and Windows backends use native attention. See the [Millie 2 Flash Preview instructions](tools/millie2/README.md#millie-2-flash-preview).
 
 Download the complete [Millie 2 Q3](https://huggingface.co/llmsforall/Millie-2-Q3) or
 [Millie 2 Ternary](https://huggingface.co/llmsforall/Millie-2-Ternary) model directory.

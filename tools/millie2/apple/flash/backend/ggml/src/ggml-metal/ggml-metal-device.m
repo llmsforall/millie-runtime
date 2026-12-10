@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 
 // Cached per graph, see ggml_metal_env.
+static _Atomic unsigned long long phone_dispatches,phone_barriers;
 #define getenv(name) ggml_metal_env(name)
 
 #ifndef TARGET_OS_VISION
@@ -1148,9 +1149,9 @@ void phone_program_replay(void *program,ggml_metal_cmd_buf_t raw,bool concurrent
         case PHONE_BYTES:[enc setBytes:bytes+c->value length:c->grid[0] atIndex:c->index];break;
         case PHONE_BUFFER:[enc setBuffer:(id)c->obj offset:c->value atIndex:c->index];break;
         case PHONE_SMEM:[enc setThreadgroupMemoryLength:c->value atIndex:c->index];break;
-        case PHONE_GRID:[enc dispatchThreadgroups:MTLSizeMake(c->grid[0],c->grid[1],c->grid[2]) threadsPerThreadgroup:MTLSizeMake(c->grid[3],c->grid[4],c->grid[5])];break;
-        case PHONE_INDIRECT:[enc dispatchThreadgroupsWithIndirectBuffer:(id)c->obj indirectBufferOffset:c->value threadsPerThreadgroup:MTLSizeMake(c->grid[0],1,1)];break;
-        case PHONE_BARRIER:[enc memoryBarrierWithScope:MTLBarrierScopeBuffers];break;
+        case PHONE_GRID:++phone_dispatches;[enc dispatchThreadgroups:MTLSizeMake(c->grid[0],c->grid[1],c->grid[2]) threadsPerThreadgroup:MTLSizeMake(c->grid[3],c->grid[4],c->grid[5])];break;
+        case PHONE_INDIRECT:++phone_dispatches;[enc dispatchThreadgroupsWithIndirectBuffer:(id)c->obj indirectBufferOffset:c->value threadsPerThreadgroup:MTLSizeMake(c->grid[0],1,1)];break;
+        case PHONE_BARRIER:++phone_barriers;[enc memoryBarrierWithScope:MTLBarrierScopeBuffers];break;
     }
     }
     [enc endEncoding];
@@ -1386,7 +1387,9 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
     [encoder->obj setThreadgroupMemoryLength:size atIndex:idx];
 }
 
+void phone_dispatch_counts(unsigned long long *dispatches,unsigned long long *barriers){*dispatches=phone_dispatches;*barriers=phone_barriers;}
 void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2) {
+    ++phone_dispatches;
     if(encoder->recording)phone_program_add(encoder->recording,(struct phone_call){.kind=PHONE_GRID,.grid={tg0,tg1,tg2,tptg0,tptg1,tptg2}});
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 }
@@ -1395,12 +1398,14 @@ void phone_dispatch_expert_width(ggml_metal_encoder_t enc,struct ggml_metal_buff
     GGML_ASSERT(grid_x>0 && grid_x<1024 && !(grid_x&(grid_x-1)));
     size_t offset=ids.offs+rows*48*sizeof(float)+16*__builtin_ctz((unsigned)grid_x);
     if(enc->recording)phone_program_add(enc->recording,(struct phone_call){.kind=PHONE_INDIRECT,.value=offset,.obj=ids.metal,.grid={threads}});
+    ++phone_dispatches;
     [enc->obj dispatchThreadgroupsWithIndirectBuffer:ids.metal indirectBufferOffset:offset threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
 }
 
 void phone_dispatch_expert_groups(ggml_metal_encoder_t enc,struct ggml_metal_buffer_id ids,int rows,int grid_x){phone_dispatch_expert_width(enc,ids,rows,grid_x,128);}
 
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
+    ++phone_barriers;
     if(encoder->recording)phone_program_add(encoder->recording,(struct phone_call){.kind=PHONE_BARRIER});
     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
