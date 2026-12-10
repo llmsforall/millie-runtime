@@ -524,7 +524,6 @@ struct Sequence {
         const char *old=getenv(name);
         _environment.try_emplace(name,old?std::optional<std::string>(old):std::nullopt);
     };
-    NSMutableDictionary *cacheOverrides=[NSMutableDictionary dictionary];
     for(NSString *key in profileOverrides){
         // null and false remove a switch: most PHONE_* switches only test whether the variable exists.
         id value=profileOverrides[key];
@@ -534,11 +533,8 @@ struct Sequence {
             [env removeObjectForKey:key];
             saveEnvironment(key.UTF8String);
             unsetenv(key.UTF8String);
-            cacheOverrides[key]=NSNull.null;
         }else{
-            NSString *setting=[NSString stringWithFormat:@"%@",value];
-            env[key]=setting;
-            cacheOverrides[key]=setting;
+            env[key]=[NSString stringWithFormat:@"%@",value];
         }
     }
     for(NSString *key in env){
@@ -558,17 +554,6 @@ struct Sequence {
     if(env[@"PHONE_VISIBLE_QSA"])_cache/="qsa-mask-v2";
     if (NSString *residents = env[@"PHONE_FLASH_RESIDENTS"])
         _cache /= std::string("resident") + residents.UTF8String;
-    // Preserve the default cache location and segregate explicit tuning profiles.
-    for(NSString *key in @[@"PHONE_FLASH_EXEMPTS", @"PHONE_HC_WIDE", @"PHONE_HC_KSPLIT", @"PHONE_HC_ROWS",
-                          @"PHONE_PAIRED_HC", @"PHONE_HEAD_STREAM", @"PHONE_HEAD_STAGE", @"PHONE_HEAD_ROWS",
-                          @"PHONE_HEAD_FLOAT4"]){
-        if(const char *value=getenv(key.UTF8String))cacheOverrides[key]=[NSString stringWithUTF8String:value];
-    }
-    if(cacheOverrides.count){
-        NSData *identity=[NSJSONSerialization dataWithJSONObject:cacheOverrides options:NSJSONWritingSortedKeys error:nil];
-        if(!identity)throw std::runtime_error("Invalid Flash profile overrides");
-        _cache /= "profile-"+digest(identity.bytes,identity.length);
-    }
     fs::create_directories(_cache);
     _cacheLock=open((_cache/"session.lock").c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
     if(_cacheLock<0 || flock(_cacheLock,LOCK_EX|LOCK_NB))
