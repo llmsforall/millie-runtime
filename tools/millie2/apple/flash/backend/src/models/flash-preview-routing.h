@@ -21,8 +21,8 @@ struct state {
     std::array<int,256> age{};
     int position=0;
     bool order_valid=false;
-    std::array<int,expert_count> recent{};
-    std::array<std::array<int,expert_count>,6> recent_history{};
+    std::array<int,adapter_expert_count> recent{};
+    std::array<std::array<int,adapter_expert_count>,6> recent_history{};
     unsigned saved_order=0;
     bool record_order=false;
     std::array<std::array<int,256>,6> history{};
@@ -246,7 +246,7 @@ static int advance(state &layer,const float *prediction) {
             std::sort(winners.begin(),winners.end(),[&](int a,int b){
                 return prediction[a]!=prediction[b]?prediction[a]>prediction[b]:a<b;
             });
-            std::array<int,expert_count> next{};
+            std::array<int,adapter_expert_count> next{};
             std::copy(winners.begin(),winners.end(),next.begin());
             const int fresh=layer.position*8;
             for(int j=0;j<8;++j){layer.save_change(j,winners[j]);layer.age[winners[j]]=fresh+7-j;}

@@ -1036,7 +1036,7 @@ static void phone_refresh_prefill_bank(phone_router_state &state,int projection,
     }
     GGML_ASSERT(projection>=0 && projection<3 && !(state.prefill_loaded_projections&(1u<<projection)));
     if(!state.prefill_loaded_projections){
-        std::array<uint8_t,flash_preview::expert_count> ids;
+        std::array<uint8_t,flash_preview::adapter_expert_count> ids;
         phone_flash_layer_seeds(state.index,ids.data(),std::max(flash_preview::trained_seed_count,state.persistent_capacity));
         std::array<bool,256> keep{};
         for(int i=0;i<state.persistent_capacity;++i)keep[ids[i]]=true;
@@ -2292,7 +2292,7 @@ static void phone_flash_retain(phone_router_state &s,const float *forecast,int r
 }
 
 static void phone_mark_prefetch(const unsigned *mask,const float *scores,int rank,uint8_t *selected) {
-    std::array<int,flash_preview::expert_count> candidates{};
+    std::array<int,flash_preview::adapter_expert_count> candidates{};
     int n=0;
     for(int e=0;e<256;++e)if(mask[e])candidates.at(n++)=e;
     GGML_ASSERT(n==flash_preview::resident_count(64) && rank<=n);
@@ -2313,7 +2313,7 @@ static bool phone_sparse_nominate(phone_router_state &state,const float *predict
     if(const char *mode=getenv("PHONE_FLASH_RETAIN"))phone_flash_retain(state,prediction,1,atoi(mode));
     auto &allowed=state.allowed_rows[0];
     state.nominated_at.resize(256);
-    std::array<int,flash_preview::expert_count> misses;
+    std::array<int,flash_preview::adapter_expert_count> misses;
     int count=0;
     for(int e=0;e<256;e+=16){
         uint32x4_t groups[4];
@@ -2348,7 +2348,7 @@ static void phone_nominate(phone_router_state & state,const float * predicted,in
         state.nominated_at.resize(count);
         flash_resident_mask(state.index,predicted,state.nominated_at.data());
         if(const char *mode=getenv("PHONE_FLASH_RETAIN"))phone_flash_retain(state,predicted,1,atoi(mode));
-        std::array<int,flash_preview::expert_count> allowed{};
+        std::array<int,flash_preview::adapter_expert_count> allowed{};
         int n=0;
         for(int e=0;e<count;++e) if(state.nominated_at[e]) allowed.at(n++)=e;
         GGML_ASSERT(n==state.persistent_capacity);
@@ -2399,7 +2399,7 @@ static void phone_nominate(phone_router_state & state,const float * predicted,in
             return a<b;
         });
         std::sort(rank.begin(),rank.begin()+8,[&](int a,int b){return predicted[a]==predicted[b]?a<b:predicted[a]>predicted[b];});
-        std::array<uint8_t,256> chosen{};std::array<int,flash_preview::expert_count> next;
+        std::array<uint8_t,256> chosen{};std::array<int,flash_preview::adapter_expert_count> next;
         std::copy_n(rank.begin(),8,next.begin());
         for(int j=0;j<8;++j){int e=rank[j];chosen[e]=1;state.reads+=!age[e];}
         int used=8;
