@@ -77,9 +77,12 @@ static int restore_session(llama_context *ctx,const char *directory,const llama_
     const int tail_count=std::min(4,meta.end);
     if(!llama_state_seq_load_file(ctx,state_name(meta.end).c_str(),0,tail,4,&loaded) ||
        loaded!=size_t(tail_count) || memcmp(tail,prompt+meta.end-tail_count,tail_count*sizeof(llama_token)))throw std::runtime_error("cannot restore live rolling state");
+    // Keep the on-disk layout. Larger profiles rebuild the list from all saved ages.
+    const bool cached_order=flash_preview::resident_count(64)<=int(routers.front().recent.size());
     for(size_t i=0;i<routers.size();++i){
         auto &l=flash_preview::layers()[i];const auto &r=routers[i];
-        l.position=r.position;l.age=r.ages;l.recent=r.recent;l.order_valid=r.valid;
+        l.position=r.position;l.age=r.ages;l.order_valid=r.valid && cached_order;
+        std::copy(r.recent.begin(),r.recent.end(),l.recent.begin());
         l.record_order=false;l.delta_history=false;l.saved_order=0;l.history_start=-1;
     }
     pools=meta.pools;
@@ -101,9 +104,12 @@ static bool checkpoint_session(llama_context *ctx,const llama_token *prompt,int 
     sync_file(state+".tmp");
     if(rename((state+".tmp").c_str(),state.c_str()))throw std::runtime_error("cannot commit live state");
     std::array<router_snapshot,40> routers;
+    const bool store_order=flash_preview::resident_count(64)<=int(routers.front().recent.size());
     for(size_t i=0;i<routers.size();++i){
         auto &l=flash_preview::layers()[i];GGML_ASSERT(l.history_start<0);
-        routers[i]={l.position,l.age,l.recent,int(l.order_valid)};
+        auto &r=routers[i];
+        r.position=l.position;r.ages=l.age;r.valid=int(l.order_valid && store_order);
+        std::copy_n(l.recent.begin(),r.recent.size(),r.recent.begin());
     }
     prefix_manifest meta{prefix_version,end,pools,(atoi(getenv("PHONE_HISTORY_LIMIT"))+3)/4};
     for(auto &layer:layers){

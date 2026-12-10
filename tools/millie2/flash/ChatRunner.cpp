@@ -1,6 +1,7 @@
 #include "Checkpoint.hpp"
 #include "Sampler.hpp"
 #include "../apple/flash/Model.hpp"
+#include "../apple/flash/backend/src/models/flash-residency.h"
 #include <atomic>
 #include <mutex>
 #include "ggml-cpu.h"
@@ -46,6 +47,8 @@ static ggml_backend_dev_t flashDevice(){
 }
 static fs::path executionCache(const fs::path &root,int gpuLayers,int threads){
     std::string id=std::to_string(threads);
+    const int residents=flash_preview::resident_count(64);
+    if(residents!=64)id+=":residents="+std::to_string(residents);
     const auto cpu=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if(!cpu)throw std::runtime_error("No Flash CPU backend available");
     const auto registration=ggml_backend_dev_backend_reg(cpu);
@@ -95,7 +98,7 @@ struct Engine {
             if(result)throw std::runtime_error("Cannot configure Flash router");
         };
         configure("PHONE_BIAS","0.5");
-        configure("PHONE_FLASH_RESIDENTS","64");
+        if(!std::getenv("PHONE_FLASH_RESIDENTS"))configure("PHONE_FLASH_RESIDENTS","64");
         configure("PHONE_FLASH_ONE_EXEMPT",nullptr);
         configure("PHONE_FAST_FLASH_MASK","1");
         configure("PHONE_WIDE_SIMD_FORECAST","1");

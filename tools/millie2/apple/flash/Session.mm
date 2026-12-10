@@ -39,7 +39,7 @@ extern "C" void phone_verify_file_mode(int);
 extern "C" void phone_history_advance(llama_context *,int);
 extern "C" void phone_flash_verify_begin(int);
 extern "C" void phone_flash_verify_commit(int,int);
-extern "C" void phone_flash_prompt_seeds(uint8_t *);
+extern "C" void phone_flash_prompt_seeds(uint8_t *,int);
 extern "C" void phone_begin_seeded_prompt(const llama_model *,const uint8_t *,size_t,bool);
 extern "C" void ggml_metal_env_reset(void);
 extern "C" uint64_t phone_pread_bytes();
@@ -905,10 +905,11 @@ struct Sequence {
         throw;
     }
     if(size_t(pos)!=reused)throw InvalidSavedPrefix("Inconsistent Flash prefix");
-    uint8_t seeds[39*64];
+    const int seedCount=std::max(flash_preview::trained_seed_count,flash_preview::resident_count(64));
+    std::vector<uint8_t> seeds(39*seedCount);
     // A restored prefix supplies expert IDs. The new sequence still needs their weights.
-    phone_flash_prompt_seeds(seeds);
-    phone_begin_seeded_prompt(_model,seeds,sizeof(seeds),true);
+    phone_flash_prompt_seeds(seeds.data(),seedCount);
+    phone_begin_seeded_prompt(_model,seeds.data(),seeds.size(),true);
     // Save stable boundaries during this forward pass. Cloned snapshots keep
     // their own archive extents when a later turn advances the working copy.
     std::map<int,std::vector<fs::path>> captures;

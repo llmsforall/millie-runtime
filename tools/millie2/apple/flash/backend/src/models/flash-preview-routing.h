@@ -21,8 +21,8 @@ struct state {
     std::array<int,256> age{};
     int position=0;
     bool order_valid=false;
-    std::array<int,64> recent{};
-    std::array<std::array<int,64>,6> recent_history{};
+    std::array<int,expert_count> recent{};
+    std::array<std::array<int,expert_count>,6> recent_history{};
     unsigned saved_order=0;
     bool record_order=false;
     std::array<std::array<int,256>,6> history{};
@@ -50,6 +50,7 @@ static std::array<state,40> load_layers() {
         const char *setting=std::getenv("PHONE_BIAS");
         const double bias=setting?std::strtod(setting,nullptr):0.5;
         GGML_ASSERT(std::isfinite(bias));
+        const bool extend_seeds=resident_count(trained_seed_count)>trained_seed_count;
         for (auto &layer:result) {
             layer.residency_bias=bias;
             layer.exempt_one=std::getenv("PHONE_FLASH_ONE_EXEMPT")!=nullptr;
@@ -59,10 +60,14 @@ static std::array<state,40> load_layers() {
                 layer.exempt_one=layer.exempt_count>0;
             }
             layer.age.fill(-1000000000);
-            for (int j=0;j<64;++j) {
+            for (int j=0;j<trained_seed_count;++j) {
                 int id=std::fgetc(file);
                 GGML_ASSERT(id>=0 && layer.age[id]==-1000000000);
                 layer.age[id]=-1-j;
+            }
+            if(extend_seeds){
+                int next=-1-trained_seed_count;
+                for(int &age:layer.age)if(age==-1000000000)age=next--;
             }
         }
         for (int i=1;i<40;++i) {
@@ -241,7 +246,7 @@ static int advance(state &layer,const float *prediction) {
             std::sort(winners.begin(),winners.end(),[&](int a,int b){
                 return prediction[a]!=prediction[b]?prediction[a]>prediction[b]:a<b;
             });
-            std::array<int,64> next{};
+            std::array<int,expert_count> next{};
             std::copy(winners.begin(),winners.end(),next.begin());
             const int fresh=layer.position*8;
             for(int j=0;j<8;++j){layer.save_change(j,winners[j]);layer.age[winners[j]]=fresh+7-j;}

@@ -1024,7 +1024,7 @@ static bool phone_read_into_slot(const void * src,void * dest,size_t bytes,bool 
 }
 extern "C" void *phone_shared_prefill_dst(const ggml_tensor *);
 void *phone_prefilled_base(const ggml_tensor *t){return phone_shared_prefill_dst(t); }
-extern "C" void phone_flash_layer_seeds(int,uint8_t *);
+extern "C" void phone_flash_layer_seeds(int,uint8_t *,int);
 static void phone_refresh_prefill_bank(phone_router_state &state,int projection,const ggml_tensor *src,
                                       const char *staged,const std::vector<bool> &used){
     if(!getenv("PHONE_PREFILL_REFRESH_BANKS") || state.index<1 || state.index>=40 ||
@@ -1036,8 +1036,8 @@ static void phone_refresh_prefill_bank(phone_router_state &state,int projection,
     }
     GGML_ASSERT(projection>=0 && projection<3 && !(state.prefill_loaded_projections&(1u<<projection)));
     if(!state.prefill_loaded_projections){
-        std::array<uint8_t,64> ids;
-        phone_flash_layer_seeds(state.index,ids.data());
+        std::array<uint8_t,flash_preview::expert_count> ids;
+        phone_flash_layer_seeds(state.index,ids.data(),std::max(flash_preview::trained_seed_count,state.persistent_capacity));
         std::array<bool,256> keep{};
         for(int i=0;i<state.persistent_capacity;++i)keep[ids[i]]=true;
         std::vector<int> victims;
@@ -1836,7 +1836,9 @@ static void phone_initial_io_lane(void *opaque,size_t lane){
     }
 }
 extern "C" void phone_begin_seeded_prompt(const llama_model *model,const uint8_t *seeds,size_t length,bool load_seed_weights){
-    GGML_ASSERT(model && length==39*64 && model->layers.size()>=40);
+    const int capacity=flash_preview::resident_count(getenv("PHONE_RESIDENT64")?64:32);
+    const int seed_count=std::max(flash_preview::trained_seed_count,capacity);
+    GGML_ASSERT(model && length==size_t(39*seed_count) && model->layers.size()>=40);
     const char *pipeline=getenv("PHONE_INITIAL_PIPELINE");
     const int worker_count=pipeline?std::clamp(atoi(pipeline),1,12):0;
     const bool overlap=worker_count && getenv("PHONE_OVERLAP_SEED");
@@ -1851,7 +1853,6 @@ extern "C" void phone_begin_seeded_prompt(const llama_model *model,const uint8_t
         auto qos=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0);
         for(int i=0;i<worker_count;++i)queues[i]=dispatch_queue_create("initial.expert.read",qos);
     }
-    int capacity=flash_preview::resident_count(getenv("PHONE_RESIDENT64")?64:32);
     uint64_t hash=1469598103934665603ull;
     for(int layer=1;layer<40;++layer){
         auto &s=phone_router_layers.at(layer);const auto &l=model->layers[layer];
@@ -1860,7 +1861,7 @@ extern "C" void phone_begin_seeded_prompt(const llama_model *model,const uint8_t
         phone_create_banks(s);GGML_ASSERT(s.persistent_capacity==capacity);
         auto &order=s.admission_order;order.resize(256);s.nominated_at.assign(256,0);
         for(int j=0;j<capacity;++j){
-            const int expert=seeds[(layer-1)*64+j];
+            const int expert=seeds[(layer-1)*seed_count+j];
             GGML_ASSERT(!s.nominated_at[expert]);s.nominated_at[expert]=capacity-j;order[j]=expert;
             hash=(hash^uint64_t(expert))*1099511628211ull;
         }
@@ -2291,7 +2292,7 @@ static void phone_flash_retain(phone_router_state &s,const float *forecast,int r
 }
 
 static void phone_mark_prefetch(const unsigned *mask,const float *scores,int rank,uint8_t *selected) {
-    std::array<int,64> candidates{};
+    std::array<int,flash_preview::expert_count> candidates{};
     int n=0;
     for(int e=0;e<256;++e)if(mask[e])candidates.at(n++)=e;
     GGML_ASSERT(n==flash_preview::resident_count(64) && rank<=n);
@@ -2300,10 +2301,11 @@ static void phone_mark_prefetch(const unsigned *mask,const float *scores,int ran
     });
     for(int j=0;j<rank;++j)selected[candidates[j]]=1;
 }
-// The logical mask protects all 64 trained residents. Only enumerate physical misses.
+// The logical mask protects every eligible expert. Only enumerate physical misses.
 static bool phone_sparse_nominate(phone_router_state &state,const float *prediction) {
     if(!getenv("PHONE_SPARSE_NOMINATE") || !state.fast_router || state.bank_peer ||
-       state.victim_mode<6 || state.slot_owner.size()<64 || getenv("PHONE_FLASH_CACHE_TRACE_ACTIVE") ||
+       state.victim_mode<6 || state.slot_owner.size()<64 ||
+       state.persistent_capacity>int(state.slot_owner.size()) || getenv("PHONE_FLASH_CACHE_TRACE_ACTIVE") ||
        getenv("PHONE_FLASH_TRIM_BANK") || getenv("PHONE_FLASH_ACTIVE_RANK"))return false;
     extern const int *flash_advance_ages(int,const float *,int &);
     int cutoff;
@@ -2311,7 +2313,7 @@ static bool phone_sparse_nominate(phone_router_state &state,const float *predict
     if(const char *mode=getenv("PHONE_FLASH_RETAIN"))phone_flash_retain(state,prediction,1,atoi(mode));
     auto &allowed=state.allowed_rows[0];
     state.nominated_at.resize(256);
-    std::array<int,64> misses;
+    std::array<int,flash_preview::expert_count> misses;
     int count=0;
     for(int e=0;e<256;e+=16){
         uint32x4_t groups[4];
@@ -2336,7 +2338,7 @@ static bool phone_sparse_nominate(phone_router_state &state,const float *predict
         phone_schedule_slot(state,misses[j],nullptr,0,false,allowed.data());
     }
     state.eligible_count[0]=state.persistent_capacity;
-    static bool reported=false;if(!reported){reported=true;puts("sparse_forecast_residents=64");}
+    static bool reported=false;if(!reported){reported=true;printf("sparse_forecast_residents=%d\n",state.persistent_capacity);}
     return true;
 }
 static void phone_nominate(phone_router_state & state,const float * predicted,int count) {
@@ -2346,7 +2348,7 @@ static void phone_nominate(phone_router_state & state,const float * predicted,in
         state.nominated_at.resize(count);
         flash_resident_mask(state.index,predicted,state.nominated_at.data());
         if(const char *mode=getenv("PHONE_FLASH_RETAIN"))phone_flash_retain(state,predicted,1,atoi(mode));
-        std::array<int,64> allowed{};
+        std::array<int,flash_preview::expert_count> allowed{};
         int n=0;
         for(int e=0;e<count;++e) if(state.nominated_at[e]) allowed.at(n++)=e;
         GGML_ASSERT(n==state.persistent_capacity);
@@ -2358,7 +2360,7 @@ static void phone_nominate(phone_router_state & state,const float * predicted,in
         }
 
         // An omitted physical prefetch is resolved from the actual router
-        // scores before expert execution. All 64 ids stay in the logical mask.
+        // scores before expert execution. Every eligible ID stays in the logical mask.
         const char *limit=getenv("PHONE_FLASH_ACTIVE_RANK");
         std::array<uint8_t,256> selected{};
         if(limit){
@@ -2397,7 +2399,7 @@ static void phone_nominate(phone_router_state & state,const float * predicted,in
             return a<b;
         });
         std::sort(rank.begin(),rank.begin()+8,[&](int a,int b){return predicted[a]==predicted[b]?a<b:predicted[a]>predicted[b];});
-        std::array<uint8_t,256> chosen{};std::array<int,64> next;
+        std::array<uint8_t,256> chosen{};std::array<int,flash_preview::expert_count> next;
         std::copy_n(rank.begin(),8,next.begin());
         for(int j=0;j<8;++j){int e=rank[j];chosen[e]=1;state.reads+=!age[e];}
         int used=8;
@@ -2732,7 +2734,7 @@ static void phone_predict_rows(void *ptr,const float *forecast,int rows){
         else if(getenv("PHONE_FLASH_PARTIAL_PREFETCH")){
             if(early)dispatch_group_wait(state.pending,DISPATCH_TIME_FOREVER);
             // Fill slots from the highest forecast logits within each trained row mask.
-            // Actual routing still selects its eight winners from all 64 eligible experts.
+            // Actual routing still selects its eight winners from the entire logical mask.
             std::array<int,64> keep{};
             int count=0;
             for(int r=0;r<rows;++r){
