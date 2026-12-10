@@ -73,7 +73,11 @@ Start Millie 2 Flash Preview from a macOS runtime installation with
 bin/millie-chat /path/to/Millie-2-Flash-preview
 ```
 
-The model uses the BF16 hyperconnection weights from the published model. On macOS, pass `--flash-hc q8` to select Q8. The runtime keeps a separate prefix cache for each precision. `GET /props` reports the active precision under `runtime.hyperconnection_precision`.
+The macOS runtime uses **Q8_0 hyperconnections** by default. Pass
+`--flash-hc bf16` to use the published BF16 hyperconnection weights, or
+`--flash-hc q8` to select Q8_0 explicitly. Both options use the same GGUF
+shards. The runtime keeps a separate prefix cache for each precision.
+`GET /props` reports the active setting under `runtime.hyperconnection_precision`.
 
 On Apple Silicon, set `MILLIE_FLASH_WIDE_PREFILL=1` with the Q8
 hyperconnection setting to process larger prompt batches. The runtime uses a
@@ -81,12 +85,12 @@ separate prefix cache for this prefill profile.
 
 Flash Preview also supports opt-in DFlash2 on Apple devices. Set `DF_MODEL`
 to a compatible DFlash2 GGUF before loading Flash Preview. The draft weights
-are separate from the eight target shards. To use both options on macOS,
-start the Q8 runtime with the following command.
+are separate from the eight target shards. To enable DFlash2 and wider prefill
+with the default Q8_0 hyperconnections on macOS, run
 
 ```sh
 DF_MODEL=/path/to/dflash2-q8.gguf MILLIE_FLASH_WIDE_PREFILL=1 \
-  bin/millie-chat --flash-hc q8 /path/to/Millie-2-Flash-preview
+  bin/millie-chat /path/to/Millie-2-Flash-preview
 ```
 
 DFlash defaults to four proposals per round. Set

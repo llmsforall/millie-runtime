@@ -60,7 +60,7 @@ def main():
         parser.add_argument("--resident-tokens", type=int, help="per-layer streamed KV capacity")
         parser.add_argument("--bias-std", type=float, help="residency bias in score standard deviations")
     if system == "Darwin":
-        parser.add_argument("--flash-hc", choices=("q8", "bf16"), help="Flash hyperconnection precision (default bf16)")
+        parser.add_argument("--flash-hc", choices=("q8", "bf16"), help="Flash hyperconnection precision (default Q8_0)")
         parser.add_argument("--resident-experts", type=int, help="resident experts per layer (Q3 32, Ternary 48, Flash 64)")
         parser.add_argument("--expert-bias", type=float, default=None, help="expert admission bias (Q3 and Ternary 1.5, Flash 0.5)")
     if system in ("Linux", "Windows"):

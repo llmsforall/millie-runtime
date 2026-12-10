@@ -30,7 +30,7 @@ int main(int argc,char **argv) {
         if(port<1 || port>65535)throw std::invalid_argument("Invalid port");
         MillieFlashSession *session=[[MillieFlashSession alloc] initWithPath:text(argv[1])
             profile:[NSURL fileURLWithPath:text(argv[2])] cache:[NSURL fileURLWithPath:text(argv[3])]
-            hyperconnectionPrecision:argc==7?text(argv[6]):@"bf16"];
+            hyperconnectionPrecision:argc==7?text(argv[6]):nil];
         std::mutex inference;
         httplib::Server server;
         millie2::chatMetadata(server,alias,argv[5],1048576,{{"backend","metal"},{"attention","streamed"},
