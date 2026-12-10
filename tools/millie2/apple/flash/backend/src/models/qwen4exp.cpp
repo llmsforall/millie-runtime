@@ -101,7 +101,7 @@ extern "C" void phone_flash_verify_commit(int keep,int width){
     }
 }
 extern "C" void millie_flash_release_router_weights(){flash_preview::release_forecast_tensors();}
-extern "C" void millie_flash_reset_router(){flash_preview::layers()=flash_preview::load_layers();}
+extern "C" void millie_flash_reset_router(){flash_preview::layers()=std::move(*flash_preview::load_layers());}
 extern "C" void phone_flash_layer_seeds(int layer_index,uint8_t *seeds,int count){
     const auto &layer=flash_preview::layers().at(layer_index);
     GGML_ASSERT(layer.position>0 || getenv("PHONE_FLASH_MTP"));

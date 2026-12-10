@@ -7,6 +7,7 @@
 #include <filesystem>
 #endif
 #include <limits>
+#include <memory>
 #include <numeric>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -39,8 +40,10 @@ struct state {
     std::vector<float> a,b,transposed_a,transposed_b;
 };
 
-static std::array<state,40> load_layers() {
-        std::array<state,40> result;
+static std::unique_ptr<std::array<state,40>> load_layers() {
+        // The full model's routing histories exceed an iOS worker thread's stack.
+        auto storage=std::make_unique<std::array<state,40>>();
+        auto &result=*storage;
 #ifdef _WIN32
         auto *file=_wfopen(std::filesystem::u8path(std::getenv("PHONE_FLASH_ROUTER")).c_str(),L"rb");
 #else
@@ -88,12 +91,12 @@ static std::array<state,40> load_layers() {
         }
         GGML_ASSERT(std::fgetc(file)==EOF);
         std::fclose(file);
-        return result;
+        return storage;
 }
 
 static std::array<state,40> & layers() {
     static auto all=load_layers();
-    return all;
+    return *all;
 }
 
 #if defined(__aarch64__)
