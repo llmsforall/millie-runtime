@@ -531,12 +531,15 @@ struct Sequence {
     } else if ([_hyperconnectionPrecision isEqualToString:@"q8"]) {
         wideOptions[@"PHONE_WIDE_EXPERT_F16"]=@"1";
 #if TARGET_OS_IOS
-        if (_ipadWidePrefill) {
+        const bool densePrefill=_ipadWidePrefill;
+#else
+        const bool densePrefill=ram>=(24ULL<<30);
+#endif
+        if (densePrefill) {
             wideOptions[@"PHONE_WIDE_DENSE_F16"]=@"1";
             wideOptions[@"PHONE_WIDE_DENSE_ATTN"]=@"1";
             wideOptions[@"PHONE_WIDE_PLE_PREFETCH"]=@"1";
         }
-#endif
         for (NSString *key in profileOverrides)[wideOptions removeObjectForKey:key];
         _wideQ8PrefillOptions=[wideOptions copy];
     }
@@ -944,8 +947,15 @@ struct Sequence {
         wideArchive,wideArchive && compactArchive);
     if(tunedArchive && benchmarkArchiveWidth>=512)profile.set("PHONE_PHYSICAL_SLOTS","32");
     if (wideQ8Prefill) {
-        for (NSString *key in _wideQ8PrefillOptions)
+        for (NSString *key in _wideQ8PrefillOptions) {
+#if !TARGET_OS_IOS
+            // The high-memory Mac comparison covered the live attention path.
+            if (ids.size()>8192 && ([key isEqualToString:@"PHONE_WIDE_DENSE_F16"] ||
+                    [key isEqualToString:@"PHONE_WIDE_DENSE_ATTN"] ||
+                    [key isEqualToString:@"PHONE_WIDE_PLE_PREFETCH"]))continue;
+#endif
             profile.set(key.UTF8String,[_wideQ8PrefillOptions[key] UTF8String]);
+        }
         if (!_customPhysicalSlots) {
             const char *slots=getenv("PHONE_PHYSICAL_SLOTS");
 #if TARGET_OS_IOS

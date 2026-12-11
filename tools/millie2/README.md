@@ -87,7 +87,9 @@ shards. The runtime keeps a separate prefix cache for each precision.
 On Apple Silicon with Q8 hyperconnections, automatic prefill usually uses
 wide batches when at least 512 prompt tokens remain after prefix-cache reuse.
 High-memory iPads use a 128-token threshold and can run 2,048-row live
-batches when memory permits. On high-memory iOS devices resuming a
+batches when memory permits. Wide live prefill uses the dense kernels and
+parallel PLE reads on these iPads and on Macs with at least 24 GiB of memory.
+On high-memory iOS devices resuming a
 million-token prefix, wide archive batches start at the saved boundary.
 Automatic mode favors narrow prefill for longer replies with a saved
 DFlash state. Send `"flash_prefill": "narrow"` or `"flash_prefill": "wide"` to
