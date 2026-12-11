@@ -12,7 +12,13 @@ NSString *text(const std::string &value) {
     return result;
 }
 NSDictionary *chatRequest(const Json &body) {
-    std::string normalized=millie2::flash::chatRequest(body).dump();
+    auto requestBody=millie2::flash::chatRequest(body);
+    if (auto mode=body.find("flash_prefill"); mode!=body.end()) {
+        if (!mode->is_string() || (*mode!="auto" && *mode!="narrow" && *mode!="wide"))
+            throw std::invalid_argument("flash_prefill must be auto, narrow, or wide");
+        requestBody["flashPrefill"]=*mode;
+    }
+    std::string normalized=requestBody.dump();
     auto *data=[NSData dataWithBytes:normalized.data() length:normalized.size()];
     NSDictionary *request=[NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
     if(!request)throw std::invalid_argument("Invalid Flash request");

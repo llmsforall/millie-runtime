@@ -2081,7 +2081,7 @@ static bool ggml_metal_supports_mul_mat_op(
 }
 
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
-    if(op->op==GGML_OP_CUSTOM && (op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424950 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424944 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424938 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424653 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424d4d || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424253 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424b56 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424131 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424132))return true;
+    if(op->op==GGML_OP_CUSTOM && (op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424950 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424944 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424938 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424653 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424d4d || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424253 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424b56 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424131 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424132 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424134))return true;
     if(op->op==GGML_OP_CUSTOM && (op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x51483655 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x51484b56 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x51485352 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x51544b49))return true;
     if(op->op==GGML_OP_CUSTOM && (op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x51415257 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x51414852))return true;
     if(op->op==GGML_OP_CUSTOM && op->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]==0x51425434)return true;

@@ -904,7 +904,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        if(getenv("PHONE_PAPER_RBA") && n_tokens==1 && il+1<n_layer && !hparams.is_recr(il+1) &&
+        if(getenv("PHONE_PAPER_RBA") && (n_tokens==1 || (getenv("PHONE_BATCH_RBA") || getenv("MILLIE_MAC_MTP_BATCH_RBA_ACTIVE"))) && il+1<n_layer && !hparams.is_recr(il+1) &&
            hparams.dsv4_compress_ratios[il+1]>0 && inp_kpool)
             begin_rba(mctx_hyb,inp_kpool,res_hc,inp_pos,il+1);
 
@@ -1450,14 +1450,23 @@ static bool phone_use_rba(const llama_ubatch &batch){
     return getenv("PHONE_PAPER_RBA") && getenv("PHONE_GENERATING_RBA") && flash_history::pools &&
            batch.pos && batch.n_tokens==1 && phone_history_logical_end(batch)>65536;
 }
+static bool phone_use_batch_rba(const llama_ubatch &batch){
+    return getenv("PHONE_PAPER_RBA") && getenv("PHONE_GENERATING_RBA") &&
+           (getenv("PHONE_BATCH_RBA") || getenv("MILLIE_MAC_MTP_BATCH_RBA_ACTIVE")) && flash_history::pools &&
+           batch.pos && batch.n_tokens>1 && batch.n_tokens<=5 &&
+           phone_history_logical_end(batch)>65536;
+}
 static int phone_absolute_kv(const llama_ubatch &batch){
     if(!getenv("PHONE_HISTORY_EXACT") || !batch.pos || !flash_history::pools)return 0;
     const int end=phone_history_logical_end(batch);
+    // Graph reservation uses placeholder positions before the live tail is evaluated.
+    if (end<=4*flash_history::pools) return 0;
     return (end+255)/256*256;
 }
 static int phone_absolute_pools(const llama_ubatch &batch){
     if(!getenv("PHONE_HISTORY_EXACT") || !batch.pos || !flash_history::pools)return 0;
     const int end=phone_history_logical_end(batch);
+    if (end<=4*flash_history::pools) return 0;
     return std::max(64,((end/4+1+63)/64)*64);
 }
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
@@ -1510,6 +1519,7 @@ public:
         bool res = true;
 
         res &= archived_pools == flash_history::pools && paper_rba==phone_use_rba(params.ubatch);
+        res &= batch_rba==phone_use_batch_rba(params.ubatch);
         res &= absolute_kv==phone_absolute_kv(params.ubatch) && absolute_pools==phone_absolute_pools(params.ubatch);
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
@@ -1526,6 +1536,7 @@ public:
     int archived_pools=flash_history::pools;
     ggml_tensor *top_history=nullptr;
     bool ordered_history=false,paper_rba=false;
+    bool batch_rba=false;
     ggml_tensor *archive_mask=nullptr;
     ggml_tensor *sparse_rows=nullptr;
     ggml_tensor *visible_mask=nullptr;
@@ -1560,6 +1571,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
     inp->paper_rba=phone_use_rba(ubatch);
+    inp->batch_rba=phone_use_batch_rba(ubatch);
     inp->absolute_kv=phone_absolute_kv(ubatch);inp->absolute_pools=phone_absolute_pools(ubatch);
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->n_kv = mctx_idx->get_n_kv();
@@ -1694,14 +1706,15 @@ static ggml_tensor *flash_live_scores(ggml_context *ctx,ggml_tensor *q,ggml_tens
 }
 void llama_model_qwen4exp::graph::begin_rba(const llama_memory_hybrid_idx_context *memory,
         llm_graph_input_kpool *input,ggml_tensor *entry,ggml_tensor *position,int il){
-    if(!input->paper_rba)return;
+    if(!input->paper_rba && !input->batch_rba)return;
+    const int queries=input->batch_rba?int(n_tokens):1;
     const auto &dest=model.layers[il];
     auto *mixed=build_hc_mix(entry,dest.hc_attn_norm,dest.hc_attn_down,dest.hc_attn_up,
                             nullptr,dest.hc_attn_down_inject,il).cur;
     auto *q=build_lora_mm(dest.index_q_proj,mixed);
-    q=ggml_reshape_3d(ctx0,q,hparams.indexer_head_size,hparams.indexer_n_head,1);
+    q=ggml_reshape_3d(ctx0,q,hparams.indexer_head_size,hparams.indexer_n_head,queries);
     q=build_rope(build_norm(q,dest.index_q_norm,nullptr,LLM_NORM_RMS,il),position,il);
-    auto *weights=ggml_fill(ctx0,ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,hparams.indexer_n_head,1),
+    auto *weights=ggml_fill(ctx0,ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,hparams.indexer_n_head,queries),
                             1.f/sqrtf(float(hparams.indexer_head_size)));
     auto &hist=flash_history::layers.at(il);
     if(!input->archive_mask)
@@ -1713,6 +1726,32 @@ void llama_model_qwen4exp::graph::begin_rba(const llama_memory_hybrid_idx_contex
     live=ggml_reshape_3d(ctx0,live,128,1,input->pool_cells->ne[0]);
     auto *live_score=flash_live_scores(ctx0,q,live,weights,input->pool_mask);
     auto *all=ggml_concat(ctx0,arch_score,live_score,0);
+    if(input->batch_rba){
+        auto *unbiased=flash_top_blocks(ctx0,all,512,true,true);
+        ggml_tensor *sums=nullptr;
+        if(getenv("MILLIE_MTP_BATCH_RBA_GPU_MOMENTS")){
+            auto metal=[](ggml_tensor*,int,int,void*){GGML_ABORT("Metal RBA moments required");};
+            const int64_t tiles=(all->ne[0]+1023)/1024;
+            for(int row=0;row<queries;++row){
+                auto *values=ggml_view_2d(ctx0,all,all->ne[0],1,all->nb[1],row*all->nb[1]);
+                auto *at=ggml_view_1d(ctx0,position,1,row*position->nb[0]);
+                ggml_tensor *args[]={values,at};
+                auto *moments=ggml_custom_4d(ctx0,GGML_TYPE_F32,tiles,2,1,1,args,2,metal,1,nullptr);
+                moments->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424d4d;
+                auto *pair=ggml_reshape_2d(ctx0,ggml_sum_rows(ctx0,moments),2,1);
+                sums=sums?ggml_concat(ctx0,sums,pair,1):pair;
+            }
+        }
+        ggml_tensor *sources[]={all,position,unbiased,sums};
+        auto *plan=ggml_custom_4d(ctx0,GGML_TYPE_I32,16387,queries,1,1,sources,sums?4:3,flash_history::rba_batch_admit,1,&hist);
+        // Run the host admission inside the metal archive pipeline so
+        // inter-layer expert forecasts stay in the same scheduled graph.
+        plan->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424134;
+        ggml_set_name(plan,"mtp_rba_provisional_admissions");
+        rba_admission[il]=plan;
+        ggml_build_forward_expand(gf,plan);
+        return;
+    }
     ggml_tensor *nominations=nullptr;
     if(getenv("PHONE_RBA_GPU_ADMIT")){
         auto metal=[](ggml_tensor*,int,int,void*){GGML_ABORT("Metal RBA admission required");};
@@ -1937,6 +1976,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         }
         auto *mask=inp_kpool->archive_mask;
         auto *index=ggml_view_3d(ctx0,hist.pooled,hist.pooled->ne[0],1,flash_history::pools,hist.pooled->nb[1],hist.pooled->nb[2],0);
+        if(inp_kpool->batch_rba && rba_admission[il] && index->type==GGML_TYPE_I8){
+            auto fallback=[](ggml_tensor *,int,int,void *){GGML_ABORT("Metal speculative RBA ranking required");};
+            auto *plans=rba_admission[il];
+            ggml_tensor *selected=nullptr;
+            for(int64_t row=0;row<n_tokens;++row){
+                auto *plan=ggml_view_1d(ctx0,plans,plans->ne[0],row*plans->nb[1]);
+                auto *query=ggml_view_3d(ctx0,q,q->ne[0],q->ne[1],1,q->nb[1],q->nb[2],row*q->nb[2]);
+                auto *live=ggml_view_2d(ctx0,score,score->ne[0],1,score->nb[1],row*score->nb[1]);
+                auto *candidate_scores=flash_archive_scores(ctx0,query,index,weights,nullptr,plan,live);
+                auto *indices=flash_top_blocks(ctx0,candidate_scores,512,true,false);
+                ggml_tensor *inputs[]={plan,indices};
+                auto *active=ggml_custom_4d(ctx0,GGML_TYPE_I32,512,1,1,1,inputs,2,fallback,1,nullptr);
+                active->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424944;
+                selected=selected?ggml_concat(ctx0,selected,active,1):active;
+            }
+            inp_kpool->ordered_history=true;
+            inp_kpool->top_history=selected;
+            return selected;
+        }
         if(getenv("PHONE_RBA_CANDIDATES") && rba_admission[il] && n_tokens==1){
             auto *candidate_ids=rba_admission[il];
             ggml_tensor *key_args[]={candidate_ids,index,pooled};
@@ -2264,8 +2322,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         }
         const bool gpu_unpack=shared && archive.disk_record_bytes && (archive.metal_prefix_pools || getenv("PHONE_HISTORY_GPU_Q6")) &&
             features%256==0 && features<=1024;
+        const bool partial_gpu_copy=getenv("PHONE_PARTIAL_ARCHIVE_GPU_COPY") && getenv("PHONE_GENERATING_RBA") &&
+            archive.metal_prefix_pools>0 && archive.mapped_kv!=MAP_FAILED && !getenv("PHONE_HISTORY_STAGED_COPY");
         const bool gpu_copy=shared && q->ne[2]>1 && k->type==GGML_TYPE_Q8_0 && !archive.disk_record_bytes &&
-            archive.gpu_kv && archive.gpu_kv->type==GGML_TYPE_I8 && archive.metal_prefix_pools>=flash_history::pools &&
+            archive.gpu_kv && archive.gpu_kv->type==GGML_TYPE_I8 &&
+            (archive.metal_prefix_pools>=flash_history::pools || partial_gpu_copy) &&
             !archive.sets && !getenv("PHONE_GROUP_ARCHIVE_PREFILL");
         const bool prefill_bank=getenv("PHONE_STABLE_ARCHIVE_PREFILL")!=nullptr;
         const bool stable=!sliced && getenv("PHONE_STABLE_ARCHIVE_BANK") && listed && (!gpu_unpack || archive.metal_prefix_pools) &&
@@ -3116,6 +3177,8 @@ struct ple_prefetch {
     std::vector<int32_t> idx;
     std::vector<uint8_t> rows;
 
+    ~ple_prefetch() { cancel(); }
+
     void cancel() {
         stop = true;
         if (worker.joinable()) worker.join();
@@ -3139,6 +3202,8 @@ ple_prefetch & ple_prefetcher() {
     return state;
 }
 }
+
+extern "C" void millie_flash_cancel_ple() { ple_prefetcher().cancel(); }
 
 extern "C" void millie_flash_prefetch_ple(const llama_model * model, const int32_t * ids, int n_ids, int first) {
     auto & state = ple_prefetcher();
@@ -3221,7 +3286,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     // random rows of the mapped table one by one waits on each SSD request in turn.
     const char *read_rows=nullptr;
 #ifdef __APPLE__
-    if(gathered && n_tokens>8){
+    if(gathered && n_tokens>8 && getenv("PHONE_WIDE_PLE_PREFETCH")){
         auto *table=model.per_layer_tok_embd;
         const size_t row_bytes=ggml_row_size(table->type,table->ne[0]);
         raw_rows.resize(row_bytes*idx.size());

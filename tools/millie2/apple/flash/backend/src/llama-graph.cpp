@@ -294,6 +294,28 @@ struct retained_expert_bank {
 };
 static std::array<retained_expert_bank,40> retained_experts;
 
+extern "C" bool millie_flash_has_retained_slot_plan(const char *plan) {
+    if (!plan || strlen(plan)!=2*retained_experts.size())return false;
+    for (size_t layer=1;layer<retained_experts.size();++layer) {
+        const auto &saved=retained_experts[layer];
+        if(!saved.buffer)return false;
+        const char field[]={plan[2*layer],plan[2*layer+1],0};
+        char *end=nullptr;
+        const long slots=strtol(field,&end,16);
+        if(end!=field+2 || slots<64 || slots>128 || size_t(slots)!=saved.owners.size())return false;
+        int state=0;
+        const auto address=reinterpret_cast<vm_address_t>(ggml_backend_buffer_get_base(saved.buffer.get()));
+        if(vm_purgable_control(mach_task_self(),address,VM_PURGABLE_GET_STATE,&state)!=KERN_SUCCESS ||
+           (state & VM_PURGABLE_STATE_MASK)!=VM_PURGABLE_VOLATILE)return false;
+    }
+    return true;
+}
+
+extern "C" void millie_flash_drop_retained_expert_banks() {
+    for(auto &saved:retained_experts)saved=retained_expert_bank{};
+}
+
+
 static bool set_bank_purge_state(ggml_backend_buffer_t buffer,int &state){
     const auto base=reinterpret_cast<vm_address_t>(ggml_backend_buffer_get_base(buffer));
     return vm_purgable_control(mach_task_self(),base,VM_PURGABLE_SET_STATE,&state)==KERN_SUCCESS;
@@ -818,12 +840,8 @@ bool phone_gather_rows(const void *base,size_t stride,size_t row_bytes,const int
         bytes+=read;
         free(scratch);
     };
-    std::vector<std::thread> workers;
-    const int spawned=int(std::min<size_t>(lanes,count))-1;
-    workers.reserve(spawned);
-    for(int i=0;i<spawned;++i)workers.emplace_back(lane);
-    lane();
-    for(auto &worker:workers)worker.join();
+    dispatch_apply_f(std::min<size_t>(lanes,count),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),
+        &lane,[](void *context,size_t){(*static_cast<decltype(lane)*>(context))();});
     phone_disk_bytes.fetch_add(bytes,std::memory_order_relaxed);
     return !failed;
 }
@@ -2128,12 +2146,12 @@ static void release_flash_banks(bool retain){
 
 extern "C" void millie_flash_release_banks(){
     release_flash_banks(false);
-    for(auto &saved:retained_experts)saved=retained_expert_bank{};
+    millie_flash_drop_retained_expert_banks();
 }
 extern "C" void millie_flash_finish_request(){release_flash_banks(true);}
 extern "C" void phone_archive_io_release(void *);
 extern "C" void millie_flash_close_weight_sources(){
-    for(auto &saved:retained_experts)saved=retained_expert_bank{};
+    millie_flash_drop_retained_expert_banks();
     for(auto &source:phone_sources){
         close(source.fd);
         if(source.bypass_fd>=0)close(source.bypass_fd);
@@ -5449,7 +5467,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     if(cur->ne[1]>8 && getenv("PHONE_WIDE_FP32_INPUT")){
         // Half inputs select the tensor-core kernels. The router and the hyper-connection
         // streams stay in f32: half streams raise the long-prompt NLL.
-        static const bool dense_half=getenv("PHONE_WIDE_DENSE_F16")!=nullptr;
+        const bool dense_half=getenv("PHONE_WIDE_DENSE_F16")!=nullptr;
         const bool half=dense_half && !strstr(w->name,"hc_") && !strstr(w->name,"ffn_gate_inp");
         ggml_prec_set_src(res,half?GGML_PREC_F16:GGML_PREC_F32,1);
     }

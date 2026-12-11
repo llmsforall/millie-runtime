@@ -84,31 +84,36 @@ The macOS runtime uses **Q8_0 hyperconnections** by default. Pass
 shards. The runtime keeps a separate prefix cache for each precision.
 `GET /props` reports the active setting under `runtime.hyperconnection_precision`.
 
-On Apple Silicon, set `MILLIE_FLASH_WIDE_PREFILL=1` with the Q8
-hyperconnection setting to process larger prompt batches. The runtime uses a
-separate prefix cache for this prefill profile.
+On Apple Silicon with Q8 hyperconnections, automatic prefill usually uses
+wide batches when at least 512 prompt tokens remain after prefix-cache reuse.
+High-memory iPads use a 128-token threshold and can run 2,048-row live
+batches when memory permits. On high-memory iOS devices resuming a
+million-token prefix, wide archive batches start at the saved boundary.
+Automatic mode favors narrow prefill for longer replies with a saved
+DFlash state. Send `"flash_prefill": "narrow"` or `"flash_prefill": "wide"` to
+override the request. `MILLIE_FLASH_WIDE_PREFILL=0` or `1` sets the default.
 
 Flash Preview also supports opt-in DFlash2 on Apple devices. Set `DF_MODEL`
-to a compatible DFlash2 GGUF before loading Flash Preview. The draft weights
-are separate from the eight target shards. To enable DFlash2 and wider prefill
-with the default Q8_0 hyperconnections on macOS, run
+to a compatible DFlash2 GGUF before loading Flash Preview.
 
 ```sh
-DF_MODEL=/path/to/dflash2-q8.gguf MILLIE_FLASH_WIDE_PREFILL=1 \
-  bin/millie-chat /path/to/Millie-2-Flash-preview
+DF_MODEL=/path/to/dflash2-q8.gguf bin/millie-chat /path/to/Millie-2-Flash-preview
 ```
 
-DFlash defaults to four proposals per round. Set
-`MILLIE_FLASH_DFLASH_DRAFT_TOKENS` to an integer from 1 to 4 to change it.
-The target still samples using the request settings. Positive thinking budgets
-use ordinary generation. A matching cached draft state can resume alongside
-the target prefix, and a target-only cached prefix can resume with ordinary
-generation.
+DFlash defaults to four proposals per round. High-memory iOS devices use
+three proposals and batched archive verification when resuming a
+million-token prefix. Set `MILLIE_FLASH_DFLASH_DRAFT_TOKENS` to an integer
+from 1 to 4 to change the proposal count. The target samples using the
+request settings. Positive thinking budgets use ordinary generation. A
+matching draft state can resume alongside the target prefix. A target-only
+million-token prefix can rebuild draft state from at least 2,048 new tokens.
 
 Set `MILLIE_FLASH_DFLASH_OVERLAP=1` to overlap expert reads and computation
 in full five-position verification rounds. On high-memory iPhones, the bundled
 Q8 profile also uses a larger expert staging plan for short requests when
-process memory permits.
+process memory permits. Requests eligible for that staging plan can reuse
+purgeable expert weights within the same session. Each request still restores
+its own routing history.
 
 Streaming requests accept a numeric `thinking_budget` (also accepted inside `vllm_xargs`). Zero is the default. A positive budget enables reasoning with `reasoning_effort` set to `low` by default, or explicitly to `high` or `xhigh`. The server streams reasoning in `delta.reasoning_content` and the answer in `delta.content`.
 
