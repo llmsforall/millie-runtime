@@ -14,6 +14,7 @@
 #import <Metal/Metal.h>
 #import <mach/mach_time.h>
 #include <sys/stat.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #import "phone-route-vote.h"
 
@@ -665,7 +666,8 @@ static void phone_release_projection(ggml_metal_t ctx,struct phone_stream_bridge
     });
 }
 static enum ggml_status phone_serve(ggml_metal_t ctx,id<MTLCommandBuffer> cmd,uint64_t seq,int count,
-        const int *order,struct phone_stream_bridge *const *markers,struct ggml_tensor *const *nodes,const int *previous_origin) {
+        const int *order,struct phone_stream_bridge *const *markers,struct ggml_tensor *const *nodes,
+        const int *previous_origin,const atomic_bool *cancelled) {
     const bool row_routing=getenv("PHONE_ROW_ROUTING")!=NULL;
     const bool timed=getenv("PHONE_BRIDGE_TIMES")!=NULL;
     struct service_span {int64_t forecast,submitted,actual,selected,released;int full,incoming;};
@@ -713,7 +715,8 @@ static enum ggml_status phone_serve(ggml_metal_t ctx,id<MTLCommandBuffer> cmd,ui
                 mach_wait_until(mach_absolute_time()+nap*1000*wait_timebase.denom/wait_timebase.numer);
             }
             while(ctx->phone_arrived.signaledValue<seq*128+j+1) {
-                if(cmd.status==MTLCommandBufferStatusError || ggml_time_us()-started>60000000) {
+                if(atomic_load_explicit(cancelled,memory_order_relaxed) ||
+                   cmd.status==MTLCommandBufferStatusError || ggml_time_us()-started>60000000) {
                     for(int k=0;k<count;++k){ctx->phone_map_ready[order[k]].signaledValue=seq;ctx->phone_ready[order[k]].signaledValue=seq;ctx->phone_down_ready[order[k]].signaledValue=seq;}
                     dispatch_group_wait(workers,DISPATCH_TIME_FOREVER);dispatch_release(workers);
                     GGML_LOG_ERROR("pipelined routing failed %s\n",cmd.error.localizedDescription.UTF8String);
@@ -1307,7 +1310,7 @@ static const struct ggml_tensor *phone_last_logits(const struct ggml_cgraph *gf,
 }
 static bool phone_history_read_node(const struct ggml_tensor *t){
     const int tag=t->op_params[GGML_MAX_OP_PARAMS/4-1];
-    return t->op==GGML_OP_CUSTOM && (tag==0x51414852 || tag==0x52424131 || tag==0x52424132);
+    return t->op==GGML_OP_CUSTOM && (tag==0x51414852 || tag==0x52424131 || tag==0x52424132 || tag==0x52424134);
 }
 static _Thread_local const struct ggml_tensor *phone_history_output;
 void phone_archive_io_release(void *object){[(id)object release];}
@@ -1388,7 +1391,7 @@ bool phone_archive_io_load(void **queue_ptr,void **file_ptr,int fd,const struct 
 static void phone_read_attention_history(struct ggml_tensor *node){
     struct ggml_tensor storage[7],out=phone_shared_tensor(node);
     const int tag=node->op_params[GGML_MAX_OP_PARAMS/4-1];
-    if(tag==0x52424131 || tag==0x52424132){
+    if(tag==0x52424131 || tag==0x52424132 || tag==0x52424134){
         int n=node->src[3]?4:(node->src[2]?3:2);
         for(int i=0;i<n;++i){storage[i]=phone_shared_tensor(node->src[i]);out.src[i]=&storage[i];}
         struct ggml_custom_op_params params;
@@ -1447,6 +1450,8 @@ static enum ggml_status phone_pipeline_graph(ggml_metal_t ctx,struct ggml_cgraph
         dispatch_group_t service=dispatch_group_create();
         bool launched=false;
         __block enum ggml_status service_status=GGML_STATUS_SUCCESS;
+        atomic_bool archive_failed=false;
+        atomic_bool *cancel_service=&archive_failed;
         NSMutableArray *batches=[NSMutableArray arrayWithObject:cmd];
         uint64_t seq=++ctx->phone_counter;
         bool observe=getenv("PHONE_ROUTE_CALIBRATE") && seq%4==0;
@@ -1683,7 +1688,7 @@ static enum ggml_status phone_pipeline_graph(ggml_metal_t ctx,struct ggml_cgraph
         const bool first_forecast_submit=getenv("PHONE_SUBMIT_FORECAST") && segment>0 && two_signals && !previous_origin && !sample;
         void (^begin_service)(id<MTLCommandBuffer>)=^(id<MTLCommandBuffer> first){
             dispatch_group_async(service,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-                service_status=phone_serve(ctx,first,seq,count,orders_ptr,markers_ptr,nodes_ptr,previous_origin);
+                service_status=phone_serve(ctx,first,seq,count,orders_ptr,markers_ptr,nodes_ptr,previous_origin,cancel_service);
             });
         };
         const bool overlap_admit=getenv("PHONE_DEFER_ADMISSION_WAIT") && getenv("PHONE_GENERATING_RBA");
@@ -1776,7 +1781,19 @@ static enum ggml_status phone_pipeline_graph(ggml_metal_t ctx,struct ggml_cgraph
                 const bool timing=getenv("PHONE_RBA_BARRIER_TIMING") && getenv("PHONE_GENERATING_RBA");
                 const int64_t begin=timing?ggml_time_us():0;
                 [cmd waitUntilCompleted];
-                GGML_ASSERT(cmd.status==MTLCommandBufferStatusCompleted);
+                if(cmd.status!=MTLCommandBufferStatusCompleted){
+                    GGML_LOG_ERROR("archive Metal command buffer failed: %s\n",
+                                   cmd.error.localizedDescription.UTF8String ?: "unknown error");
+                    atomic_store_explicit(cancel_service,true,memory_order_relaxed);
+                    dispatch_group_wait(service,DISPATCH_TIME_FOREVER);
+                    dispatch_release(service);
+                    if(direct_buf){
+                        phone_end_direct_output();
+                        [direct_buf release];
+                    }
+                    [saved_head release];
+                    return GGML_STATUS_FAILED;
+                }
                 const int64_t ready=timing?ggml_time_us():0;
                 phone_read_attention_history(node);
                 if(timing){
@@ -2072,7 +2089,7 @@ static enum ggml_status phone_pipeline_graph(ggml_metal_t ctx,struct ggml_cgraph
         if(lag)[cmd encodeSignalEvent:ctx->phone_arrived value:seq*128+count+1];
         [cmd commit];
         int64_t encoded=ggml_time_us();
-        if(!launched)service_status=phone_serve(ctx,cmd,seq,count,order,markers,nodes,previous_origin);
+        if(!launched)service_status=phone_serve(ctx,cmd,seq,count,order,markers,nodes,previous_origin,cancel_service);
         dispatch_group_wait(service,DISPATCH_TIME_FOREVER);dispatch_release(service);
         [cmd waitUntilCompleted];
         if(phone_timed_graph)phone_end_timeline(&timeline,seq,batches);

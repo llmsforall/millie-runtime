@@ -83,6 +83,7 @@ struct rba_checkpoint {
 };
 struct layer {
     rba_checkpoint saved_rba;
+    std::vector<rba_checkpoint> provisional_rba;
     std::unique_ptr<rba_pool> rba;
     const ggml_tensor *k=nullptr,*v=nullptr,*idx=nullptr;
     ggml_tensor *pooled=nullptr,*gpu_kv=nullptr;
@@ -887,6 +888,109 @@ static void rba_admit(ggml_tensor *out,int ith,int,void *ctx){
         result[1]=count;
     }
 }
+// Keep the real eviction order untouched until the verifier knows how many
+// rows survive. A nonresident outside the unbiased top 512 cannot enter the
+// biased top 512, since the bias can only increase resident scores.
+static void rba_batch_admit(ggml_tensor *out,int ith,int,void *ctx) {
+    if(ith)return;
+    auto &l=*static_cast<layer *>(ctx);
+    // The provisional plan reads only eviction order. After a batch commit
+    // that order is already available without rebuilding resident payload state.
+    std::vector<int> order;
+    if(l.rba){
+        auto &state=*l.rba;
+        if(state.fetch.valid())state.fetch.get();
+        order.assign(state.ages.begin(),state.ages.end());
+    }else order=l.saved_rba.ages;
+    l.provisional_rba.clear();
+    const auto *positions=static_cast<const int *>(out->src[1]->data);
+    const auto *unbiased=static_cast<const char *>(out->src[2]->data);
+    struct Candidate { int id; float score; };
+    std::vector<Candidate> candidates;
+    candidates.reserve(16384+512);
+    constexpr uint8_t resident=1,nominated=2;
+    thread_local std::vector<uint8_t> membership;
+    // Archive admission IDs are dense. Keep membership in a byte per key
+    // and retain the chronological eviction vector for exact tie handling.
+    const size_t required=std::max(size_t(out->src[0]->ne[0]),size_t(order.empty()?0:
+        *std::max_element(order.begin(),order.end())+1));
+    membership.assign(required,0);
+    for(int id:order)membership[id]=resident;
+    for(int row=0;row<out->ne[1];++row){
+        const int pos=positions[row],blocks=pos/4;
+        GGML_ASSERT(blocks>=pools && blocks<=out->src[0]->ne[0]);
+        const auto *raw=reinterpret_cast<const float *>(static_cast<const char *>(out->src[0]->data)+row*out->src[0]->nb[1]);
+        float bonus;
+        if(out->src[3]){
+            const auto *moments=reinterpret_cast<const float *>(static_cast<const char *>(out->src[3]->data)+row*out->src[3]->nb[1]);
+            const float mean=moments[0]/blocks;
+            const float variance=std::max(0.f,moments[1]/blocks-mean*mean);
+            bonus=.5f*std::sqrt(variance);
+        }else{
+            const double mean=std::accumulate(raw,raw+blocks,0.)/blocks;
+            double variance=0;
+            for(int key=0;key<blocks;++key){
+                const double difference=raw[key]-mean;
+                variance+=difference*difference;
+            }
+            bonus=.5f*std::sqrt(variance/blocks);
+        }
+        candidates.clear();
+        for(int id:order)if(id<blocks)candidates.push_back({id,raw[id]+bonus});
+        bool clipped=false;
+        const auto *top=reinterpret_cast<const int *>(unbiased+row*out->src[2]->nb[1]);
+        for(int k=0;k<512;++k){
+            const int id=top[k];
+            if(id<0 || id>=blocks){clipped=true;continue;}
+            if(!(membership[id]&resident))candidates.push_back({id,raw[id]});
+        }
+        if(clipped){
+            // The current row can complete one live pool. It contributes to
+            // attention, but cannot participate in the earlier admission.
+            candidates.clear();
+            for(int id=0;id<blocks;++id)candidates.push_back({id,raw[id]+((membership[id]&resident)?bonus:0.f)});
+        }
+        GGML_ASSERT(candidates.size()>=512);
+        const auto better=[](const Candidate &a,const Candidate &b){
+            return a.score==b.score?a.id<b.id:a.score>b.score;
+        };
+        if(candidates.size()>512)std::nth_element(candidates.begin(),candidates.begin()+512,candidates.end(),better);
+        candidates.resize(512);
+        std::sort(candidates.begin(),candidates.end(),[](const Candidate &a,const Candidate &b){return a.id<b.id;});
+        if(getenv("MILLIE_MTP_BATCH_RBA_AUDIT")){
+            std::vector<float> reference(raw,raw+blocks);
+            for(int id:order)if(id<blocks)reference[id]+=bonus;
+            const auto expected=rba_oracle_top(reference.data(),blocks,{});
+            for(int k=0;k<512;++k)GGML_ASSERT(expected[k]==candidates[k].id);
+        }
+        for(const auto &candidate:candidates)membership[candidate.id]|=nominated;
+        order.erase(std::remove_if(order.begin(),order.end(),[&](int id){return membership[id]&nominated;}),order.end());
+        for(const auto &candidate:candidates){
+            if(membership[candidate.id]&resident){
+                order.push_back(candidate.id);
+                membership[candidate.id]=resident;
+            }
+        }
+        for(const auto &candidate:candidates){
+            if(membership[candidate.id]&nominated){
+                order.push_back(candidate.id);
+                membership[candidate.id]=resident;
+            }
+        }
+        if(order.size()>16384){
+            const auto displaced=order.end()-16384;
+            for(auto it=order.begin();it!=displaced;++it)membership[*it]=0;
+            order.erase(order.begin(),displaced);
+        }
+        auto *plan=reinterpret_cast<int *>(static_cast<char *>(out->data)+row*out->nb[1]);
+        plan[0]=pos;
+        plan[1]=int(order.size());
+        std::copy(order.begin(),order.end(),plan+2);
+        std::sort(plan+2,plan+2+plan[1]);
+        if(pos%4==3)plan[2+plan[1]++]=pos/4;
+        l.provisional_rba.push_back({pos,order});
+    }
+}
 static void rba_active(ggml_tensor *out,int ith,int,void *ctx){
     if(ith)return;
     auto &l=*static_cast<layer*>(ctx);
@@ -1584,6 +1688,15 @@ extern "C" void phone_history_reset(){
     for(auto &b:phase_source_bytes)b=0;for(auto &h:phase_records_reused)h=0;
     bank_reuses=0;selected_reuses=0;
     pools=0;for(auto &q:quartiles)q=0;read_bytes=0;read_calls=0;hits=0;mapped_reads=0;prefix_gpu_reads=0;gather_us=0;first_pool=INT_MAX;last_pool=-1;
+}
+extern "C" void phone_history_commit_rba_batch(int used){
+    for(auto &layer:flash_history::layers){
+        if(layer.provisional_rba.empty())continue;
+        GGML_ASSERT(used>0 && size_t(used)<=layer.provisional_rba.size());
+        layer.saved_rba=std::move(layer.provisional_rba[used-1]);
+        layer.provisional_rba.clear();
+        layer.rba.reset();
+    }
 }
 extern "C" void phone_history_advance(llama_context *ctx,int end){flash_history::advance(ctx,end);}
 // Called after sampling has synchronized the logits for this interval.

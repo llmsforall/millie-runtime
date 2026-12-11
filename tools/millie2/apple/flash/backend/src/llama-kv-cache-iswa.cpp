@@ -80,7 +80,17 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         size_swa = size_base;
     }
 
-    LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
+
+    bool only_sliding_draft = !swa_full && !mem_other && model.arch == LLM_ARCH_DFLASH;
+    for (uint32_t layer = 0; only_sliding_draft && layer < hparams.n_layer(); ++layer) {
+        only_sliding_draft = hparams.is_swa(layer);
+    }
+    // The non-SWA cache still places sequence cells when it owns no DFlash
+    // tensors. Reclaim these bookkeeping cells at the real window boundary.
+    const uint32_t base_cells = only_sliding_draft ? size_swa : size_base;
+    const uint32_t base_window = only_sliding_draft ? hparams.n_swa : 0;
+    const auto base_window_type = only_sliding_draft ? hparams.swa_type : LLAMA_SWA_TYPE_NONE;
+    LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, base_cells);
 
     llama_memory_t mem_other_base = nullptr;
     if (mem_other) {
@@ -94,8 +104,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     kv_base = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k, type_v,
-            v_trans, offload, unified, size_base, n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+            v_trans, offload, unified, base_cells, n_seq_max,
+            base_window, base_window_type, mem_other_base, filter_base, reuse, share);
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 

@@ -3,6 +3,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <sys/clonefile.h>
 #if TARGET_OS_IOS
+#include <sys/utsname.h>
 #include <os/proc.h>
 #endif
 #include "Model.hpp"
@@ -27,6 +28,8 @@ extern "C" void millie_flash_finish_request();
 extern "C" void millie_flash_close_weight_sources();
 #if TARGET_OS_IOS
 extern "C" bool millie_flash_file_backed_bf16(const llama_model *);
+extern "C" bool millie_flash_has_retained_slot_plan(const char *);
+extern "C" void millie_flash_drop_retained_expert_banks();
 #endif
 extern "C" void millie_flash_reset_router();
 extern "C" void millie_flash_release_router_weights();
@@ -39,10 +42,14 @@ extern "C" void phone_verify_file_mode(int);
 extern "C" void phone_history_advance(llama_context *,int);
 extern "C" void phone_flash_verify_begin(int);
 extern "C" void phone_flash_verify_commit(int,int);
+extern "C" void phone_history_commit_rba_batch(int);
 extern "C" void phone_flash_prompt_seeds(uint8_t *,int);
 extern "C" void phone_begin_seeded_prompt(const llama_model *,const uint8_t *,size_t,bool);
 extern "C" void ggml_metal_env_reset(void);
 extern "C" uint64_t phone_pread_bytes();
+extern "C" void millie_flash_prefetch_ple(const llama_model *,const int32_t *,int,int);
+extern "C" void millie_flash_wait_ple(int);
+extern "C" void millie_flash_cancel_ple();
 extern "C" void phone_routing_cost(uint64_t *,uint64_t *,uint64_t *);
 extern "C" void phone_pipeline_times(uint64_t *,uint64_t *,uint64_t *);
 extern "C" void phone_fill_reset();
@@ -55,6 +62,7 @@ namespace {
 namespace fs = std::filesystem;
 using Tokens = std::vector<llama_token>;
 constexpr int limit = 1048576;
+constexpr size_t widePrefillMinTokens = 512;
 std::atomic_bool modelInUse{false};
 
 std::string digest(const void *data,size_t bytes) {
@@ -267,6 +275,11 @@ struct FlashRequestProfile {
         previous.try_emplace(key,old?std::optional<std::string>(old):std::nullopt);
         setenv(key,value,1);
     }
+    void clear(const char *key) {
+        const char *old=getenv(key);
+        previous.try_emplace(key,old?std::optional<std::string>(old):std::nullopt);
+        unsetenv(key);
+    }
     explicit FlashRequestProfile(bool active,bool wideArchive,bool compactArchive){
         if(!active && !wideArchive)return;
         const char *eligible=getenv("PHONE_FLASH_RESIDENTS") ?: "64";
@@ -294,6 +307,7 @@ struct FlashRequestProfile {
             if(value)setenv(key.c_str(),value->c_str(),1);
             else unsetenv(key.c_str());
         }
+        if(!previous.empty())ggml_metal_env_reset();
     }
 };
 
@@ -301,8 +315,13 @@ struct FlashRequestProfile {
 
 constexpr size_t draftCheckpointLimit = 24U << 20;
 constexpr char draftCheckpoint[] = "dflash-prefix-v1";
+constexpr char recurrentLayout[] = "recurrent-layout";
 
 std::string draftFileIdentity(const char *path) {
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
+    if (const char *hash=getenv("MILLIE_FDA_DRAFT_SHA"))
+        return std::string("fda-draft-sha256/")+hash;
+#endif
     struct stat file{};
     if (stat(path,&file) || !S_ISREG(file.st_mode)) throw std::invalid_argument("Invalid DFlash head path");
     return std::to_string(file.st_dev)+"/"+std::to_string(file.st_ino)+"/"+std::to_string(file.st_size)+"/"+
@@ -383,6 +402,7 @@ struct Sequence {
     std::shared_ptr<llama_model> _draftModel;
     std::string _draftIdentity;
     int _draftDepth;
+    bool _customDraftDepth;
     fs::path _cache;
     fs::path _pendingChat;
     std::unique_ptr<WorkingDirectory> _pendingPrefix;
@@ -391,7 +411,13 @@ struct Sequence {
     std::unique_ptr<WorkingDirectory> _previousTurn;
     fs::path _previousChat;
     bool _bf16Prefill;
-    bool _wideQ8Prefill;
+    NSString *_defaultQ8PrefillMode;
+    NSDictionary *_wideQ8PrefillOptions;
+    bool _customPhysicalSlots;
+#if TARGET_OS_IOS
+    bool _automaticShortBankReuse;
+    bool _ipadWidePrefill;
+#endif
     bool _compactExpertBanks;
     int _liveBatchLimit;
     int _prefillThreads;
@@ -431,15 +457,20 @@ struct Sequence {
     _hyperconnectionPrecision=[env[@"PHONE_FLASH_HC"] copy] ?: @"source";
     _bf16Prefill=[_hyperconnectionPrecision isEqualToString:@"bf16"];
     const char *wide=getenv("MILLIE_FLASH_WIDE_PREFILL");
-    _wideQ8Prefill=[_hyperconnectionPrecision isEqualToString:@"q8"] && wide && strcmp(wide,"1")==0;
+    _defaultQ8PrefillMode=wide ? (strcmp(wide,"1")==0 ? @"wide" : @"narrow") : @"auto";
+    _customPhysicalSlots=profileOverrides[@"PHONE_PHYSICAL_SLOTS"]!=nil;
     _liveBatchLimit=1024;
+#if TARGET_OS_IOS
+    struct utsname device{};
+    _ipadWidePrefill=uname(&device)==0 && strncmp(device.machine,"iPad",4)==0 &&
+        NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30);
+#endif
     _prefillThreads=4;
 #if TARGET_OS_IOS
     if(profile.isFileURL){
         env[@"PHONE_METAL_RESOURCE_DIR"]=profile.URLByDeletingLastPathComponent.path;
     }
     const uint64_t ram = NSProcessInfo.processInfo.physicalMemory;
-    if (_wideQ8Prefill && [env[@"PHONE_PHYSICAL_SLOTS"] intValue]>64)env[@"PHONE_PHYSICAL_SLOTS"]=@"64";
     if (_bf16Prefill && ram >= 9000000000ULL) {
         env[@"PHONE_RETAIN_WEIGHTS"]=@"1";
         env[@"PHONE_BF16_HC_PROJECT"]=@"1";
@@ -470,7 +501,7 @@ struct Sequence {
 #else
     const uint64_t ram=NSProcessInfo.processInfo.physicalMemory;
     const char *configuredDraft=getenv("DF_MODEL");
-    if (ram<=(24ULL<<30) && (_wideQ8Prefill || (configuredDraft && *configuredDraft)) &&
+    if (ram<=(24ULL<<30) && configuredDraft && *configuredDraft &&
             [env[@"PHONE_PHYSICAL_SLOTS"] intValue]>48) {
         env[@"PHONE_PHYSICAL_SLOTS"]=@"48";
     }
@@ -487,22 +518,30 @@ struct Sequence {
         [env removeObjectForKey:@"PHONE_HISTORY_METAL_PREFILL_ONLY"];
     }
 #endif
-    if(_bf16Prefill || _wideQ8Prefill){
-        env[@"PHONE_PREFILL_READ"]=@"4";
-        env[@"PHONE_PREFILL_REUSE_BANKS"]=@"1";
-        if (!_compactExpertBanks) env[@"PHONE_PREFILL_REFRESH_BANKS"]=@"1";
-        env[@"PHONE_PREFILL_READ_AHEAD"]=@"1";
-        env[@"PHONE_WIDE_BF16_ROUTER"]=@"1";
-        env[@"PHONE_WIDE_SIMD_FORECAST"]=@"1";
-        env[@"PHONE_WIDE_VISIBLE_QSA"]=@"1";
-        env[@"PHONE_WIDE_FP32_INPUT"]=@"1";
-        if (_wideQ8Prefill)env[@"PHONE_WIDE_EXPERT_F16"]=@"1";
-        if (_bf16Prefill)env[@"PHONE_BF16_HC_MIX"]=@"1";
-        env[@"PHONE_OVERLAP_SEED"]=@"1";
-        env[@"PHONE_TRIM_PROMPT"]=@"1";
-        env[@"PHONE_CACHE_SHORT_ARCHIVE"]=@"1";
-        env[@"PHONE_HISTORY_Q8_PREFIX"]=@"1";
-        env[@"PHONE_HISTORY_SELECTED_LIMIT"]=@"2048";
+    NSMutableDictionary *wideOptions=[@{
+        @"PHONE_PREFILL_READ":@"4", @"PHONE_PREFILL_REUSE_BANKS":@"1", @"PHONE_PREFILL_READ_AHEAD":@"1",
+        @"PHONE_WIDE_BF16_ROUTER":@"1", @"PHONE_WIDE_SIMD_FORECAST":@"1", @"PHONE_WIDE_VISIBLE_QSA":@"1",
+        @"PHONE_WIDE_FP32_INPUT":@"1", @"PHONE_OVERLAP_SEED":@"1", @"PHONE_TRIM_PROMPT":@"1",
+        @"PHONE_CACHE_SHORT_ARCHIVE":@"1", @"PHONE_HISTORY_Q8_PREFIX":@"1", @"PHONE_HISTORY_SELECTED_LIMIT":@"2048"
+    } mutableCopy];
+    if (!_compactExpertBanks)wideOptions[@"PHONE_PREFILL_REFRESH_BANKS"]=@"1";
+    if (_bf16Prefill) {
+        wideOptions[@"PHONE_BF16_HC_MIX"]=@"1";
+        [env addEntriesFromDictionary:wideOptions];
+    } else if ([_hyperconnectionPrecision isEqualToString:@"q8"]) {
+        wideOptions[@"PHONE_WIDE_EXPERT_F16"]=@"1";
+#if TARGET_OS_IOS
+        const bool densePrefill=_ipadWidePrefill;
+#else
+        const bool densePrefill=ram>=(24ULL<<30);
+#endif
+        if (densePrefill) {
+            wideOptions[@"PHONE_WIDE_DENSE_F16"]=@"1";
+            wideOptions[@"PHONE_WIDE_DENSE_ATTN"]=@"1";
+            wideOptions[@"PHONE_WIDE_PLE_PREFETCH"]=@"1";
+        }
+        for (NSString *key in profileOverrides)[wideOptions removeObjectForKey:key];
+        _wideQ8PrefillOptions=[wideOptions copy];
     }
     if (const char *draftPath=getenv("DF_MODEL"); draftPath && *draftPath) {
         env[@"PHONE_DFLASH_SKIP_ANCHOR"]=@"1";
@@ -518,6 +557,8 @@ struct Sequence {
 #if TARGET_OS_IOS
             if ([env[@"PHONE_PHYSICAL_SLOTS"] intValue]>64)env[@"PHONE_PHYSICAL_SLOTS"]=@"64";
             env[@"PHONE_DFLASH_REPLAY_CONV"]=@"1";
+            _automaticShortBankReuse=ram>=(11ULL<<30) && _wideQ8PrefillOptions &&
+                profileOverrides[@"PHONE_RETAIN_WEIGHTS"]==nil;
 #endif
         }
     }
@@ -550,7 +591,9 @@ struct Sequence {
     _cache=cache.fileSystemRepresentation;
     if(env[@"PHONE_FLASH_ONE_EXEMPT"])_cache/="bias1.5-one-exempt";
     if(_bf16Prefill)_cache/="bf16-wide-v1";
-    if(_wideQ8Prefill)_cache/="q8-wide-v1";
+    // Automatic batching extends the ordinary Q8 cache. Keep the legacy
+    // wide-only namespace for installations that explicitly selected it.
+    if(_wideQ8PrefillOptions && [_defaultQ8PrefillMode isEqualToString:@"wide"])_cache/="q8-wide-v1";
 #if !TARGET_OS_IOS
     if(env[@"PHONE_BF16_HC_PROJECT"])_cache/="bf16-project-v1";
 #endif
@@ -585,6 +628,7 @@ struct Sequence {
         _draftIdentity=draftFileIdentity(draftPath);
         _draftDepth=4;
         if (const char *setting=getenv("MILLIE_FLASH_DFLASH_DRAFT_TOKENS")) {
+            _customDraftDepth=true;
             char *end=nullptr;
             const long depth=strtol(setting,&end,10);
             if (end==setting || *end || depth<1 || depth>4)
@@ -614,7 +658,10 @@ struct Sequence {
 - (void)dealloc {
     _pendingPrefix.reset();
     _draftModel.reset();
-    if(_model)llama_model_free(_model);
+    if(_model){
+        millie_flash_cancel_ple();
+        llama_model_free(_model);
+    }
     if(_ownsModel){
         millie_flash_release_router_weights();
         millie_flash_close_weight_sources();
@@ -724,6 +771,25 @@ struct Sequence {
     const auto *vocab=llama_model_get_vocab(_model);
     size_t turnEnd=0;
     Tokens ids=format(vocab,request,generate,system,&turnEnd,_textTokens);
+    int benchmarkArchiveWidth=0;
+    bool prefillOnly=false, forcePlainDecode=false, forceDraftSeed=false, forceReplay=false;
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
+    prefillOnly=[request[@"benchPrefillOnly"] boolValue];
+    forcePlainDecode=[request[@"benchDisableDraft"] boolValue];
+    forceDraftSeed=[request[@"benchSeedDraft"] boolValue];
+    forceReplay=[request[@"benchReplayPrefix"] boolValue];
+    if (NSNumber *checkpoint=request[@"benchCheckpointTokens"]) {
+        const size_t end=checkpoint.unsignedLongLongValue;
+        if((generate && !prefillOnly) || system || end==0 || end>ids.size())
+            throw std::invalid_argument("Invalid benchmark checkpoint length");
+        ids.resize(end);
+        turnEnd=end;
+    }
+    benchmarkArchiveWidth=[request[@"benchArchiveRows"] intValue];
+    if (benchmarkArchiveWidth && (system || benchmarkArchiveWidth<64 ||
+            benchmarkArchiveWidth>2048 || benchmarkArchiveWidth%64))
+        throw std::invalid_argument("Invalid benchmark archive width");
+#endif
     if(ids.empty() || (generate && ids.size()>=limit))throw std::runtime_error("Flash context is full");
     NSNumber *requested=request[@"max_tokens"];
     if(generate && requested && (![requested isKindOfClass:NSNumber.class] ||
@@ -731,6 +797,12 @@ struct Sequence {
        [requested longLongValue]>limit-int(ids.size())))
         throw std::runtime_error("Requested output exceeds the available Flash context or is invalid");
     const int budget=generate?(requested?requested.intValue:limit-int(ids.size())):0;
+    id prefillMode=request[@"flashPrefill"] ?: _defaultQ8PrefillMode;
+    if (![prefillMode isKindOfClass:NSString.class] ||
+        !([prefillMode isEqualToString:@"auto"] || [prefillMode isEqualToString:@"narrow"] || [prefillMode isEqualToString:@"wide"]))
+        throw std::invalid_argument("flash_prefill must be auto, narrow, or wide");
+    if (request[@"flashPrefill"] && !_wideQ8PrefillOptions && ![prefillMode isEqualToString:@"auto"])
+        throw std::invalid_argument("flash_prefill overrides require Q8 hyperconnections");
     const auto start=std::chrono::steady_clock::now();
     const uint64_t readStart=phone_pread_bytes();
     using Clock=std::chrono::steady_clock;
@@ -816,6 +888,10 @@ struct Sequence {
             reused=completed;
         }
     }
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
+    if (NSNumber *required=request[@"benchRequiredPrefix"]; required && required.unsignedLongLongValue!=reused)
+        throw std::runtime_error("Required Flash prefix did not match");
+#endif
     if(reused)touch(source);
     [self trimCacheKeeping:std::vector<fs::path>{systemPath,dest,source}];
     if(!generate && reused==ids.size() && source==dest)
@@ -824,76 +900,191 @@ struct Sequence {
     WorkingDirectory &work=*workingCopy;
     if(generate && reused==ids.size())reused=0;
     if(reused)work.branch(source);
-    const int liveRowsInPrefix=reused>=65536 ? millie_flash_prefix_live_rows(source.c_str(),reused) : -1;
-    const bool compactArchive=_wideQ8Prefill && liveRowsInPrefix>=0 && liveRowsInPrefix<2048;
-    const int archivePrefillWidth=compactArchive ? (TARGET_OS_IOS?1024:512) : reused>=65536 ? 256 : 64;
-    const bool wideArchive=_wideQ8Prefill && !_compactExpertBanks && ids.size()>=8192+archivePrefillWidth &&
-        ids.size()-std::max(reused,size_t(8192))>=archivePrefillWidth;
-    FlashRequestProfile profile((_bf16Prefill || wideArchive) && ids.size()>=65536,wideArchive,wideArchive && compactArchive);
-    DFlash draft;
-    const char *physicalSlots=getenv("PHONE_PHYSICAL_SLOTS");
-    const int depth=std::min(_draftDepth,physicalSlots?atoi(physicalSlots)/8-1:_draftDepth);
-    bool speculative=generate && bool(_draftModel) && depth>0 &&
-        [request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue]==0;
-    std::vector<uint8_t> draftState;
-    if (speculative && reused) {
-        draftState=readDraftPrefix(source,draftKey(_draftIdentity,ids,reused));
-        speculative=!draftState.empty();
+    const size_t uncachedTokens=ids.size()-reused;
+    size_t wideThreshold=widePrefillMinTokens;
+#if TARGET_OS_IOS
+    if (_ipadWidePrefill)wideThreshold=128;
+#endif
+    const bool savedDraft=reused && fs::is_regular_file(source/draftCheckpoint);
+    bool savedReplay=false;
+    if (reused) {
+        std::ifstream layout(source/recurrentLayout);
+        if (layout) {
+            std::string encoding;
+            layout>>encoding;
+            savedReplay=encoding=="replay";
+        } else savedReplay=savedDraft && !getenv("PHONE_STATE_SNAPSHOTS");
+    }
+    bool tunedLongDecode=false;
+    bool relativeArchive=false;
+#if TARGET_OS_IOS
+    tunedLongDecode=reused>=1'000'000 && _wideQ8PrefillOptions &&
+        NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30) && getenv("PHONE_RESIDENT64") &&
+        !getenv("PHONE_FLASH_RESIDENTS");
+    relativeArchive=tunedLongDecode && reused%4==0 && uncachedTokens>=129 && !benchmarkArchiveWidth;
+#endif
+    const bool explicitWide=[prefillMode isEqualToString:@"wide"];
+    const bool autoPrefill=[prefillMode isEqualToString:@"auto"];
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
+    relativeArchive |= [request[@"benchRelativeArchiveBatches"] boolValue];
+#endif
+    // Preserve the narrow suffix for longer speculative replies. A wider suffix
+    // gets the first token out sooner on short replies but can lower draft acceptance.
+    const bool shortReply=!_draftModel || !savedDraft || forcePlainDecode || prefillOnly || budget<=64;
+    const bool wideQ8Prefill=_wideQ8PrefillOptions && (explicitWide ||
+        (autoPrefill && (relativeArchive ? shortReply : uncachedTokens>=wideThreshold)));
+    const int liveRowsInPrefix=(reused>=65536 || (benchmarkArchiveWidth && reused>=8192))
+        ? millie_flash_prefix_live_rows(source.c_str(),reused) : -1;
+    const bool compactArchive=wideQ8Prefill && liveRowsInPrefix>=0 && liveRowsInPrefix<2048;
+    const int archivePrefillWidth=benchmarkArchiveWidth ? benchmarkArchiveWidth : relativeArchive ?
+        (uncachedTokens<=192 ? 192 : uncachedTokens<512 ? 256 : uncachedTokens<1024 ? 512 : 1024) :
+        compactArchive ? (TARGET_OS_IOS?1024:512) : reused>=65536 ? 256 : 64;
+    const int minArchiveRows=relativeArchive ? std::max(64,archivePrefillWidth-63) : archivePrefillWidth;
+    const bool wideArchive=wideQ8Prefill && !_compactExpertBanks && ids.size()>=8192+minArchiveRows &&
+        ids.size()-std::max(reused,size_t(8192))>=minArchiveRows;
+    const bool tunedArchive=benchmarkArchiveWidth && wideArchive && compactArchive;
+    FlashRequestProfile profile((_bf16Prefill || wideArchive) && (ids.size()>=65536 || tunedArchive),
+        wideArchive,wideArchive && compactArchive);
+    if(tunedArchive && benchmarkArchiveWidth>=512)profile.set("PHONE_PHYSICAL_SLOTS","32");
+    if (wideQ8Prefill) {
+        for (NSString *key in _wideQ8PrefillOptions) {
+#if !TARGET_OS_IOS
+            // The high-memory Mac comparison covered the live attention path.
+            if (ids.size()>8192 && ([key isEqualToString:@"PHONE_WIDE_DENSE_F16"] ||
+                    [key isEqualToString:@"PHONE_WIDE_DENSE_ATTN"] ||
+                    [key isEqualToString:@"PHONE_WIDE_PLE_PREFETCH"]))continue;
+#endif
+            profile.set(key.UTF8String,[_wideQ8PrefillOptions[key] UTF8String]);
+        }
+        if (!_customPhysicalSlots) {
+            const char *slots=getenv("PHONE_PHYSICAL_SLOTS");
+#if TARGET_OS_IOS
+            if (slots && atoi(slots)>64)profile.set("PHONE_PHYSICAL_SLOTS","64");
+#else
+            if (slots && atoi(slots)>48 && NSProcessInfo.processInfo.physicalMemory<=(24ULL<<30))
+                profile.set("PHONE_PHYSICAL_SLOTS","48");
+#endif
+        }
     }
 #if TARGET_OS_IOS
-    // The larger banks are for short, opt-in DFlash on the high-memory tier.
-    // Keep the normal banks when the process is already close to its limit.
-    if (speculative && !_wideQ8Prefill && ids.size()+size_t(budget)<=512 &&
+    if(tunedLongDecode && !_customPhysicalSlots && !benchmarkArchiveWidth &&
+       (!wideArchive || archivePrefillWidth<=256)) {
+        constexpr uint64_t highBankHeadroom=5'500'000'000ULL;
+        profile.set("PHONE_PHYSICAL_SLOTS",os_proc_available_memory()>=highBankHeadroom ? "56" : "48");
+    }
+#endif
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
+    if (NSNumber *slots=request[@"benchPhysicalSlots"]) {
+        const int count=slots.intValue;
+        if(count<32 || count>64 || count%8)throw std::invalid_argument("Invalid benchmark physical slot count");
+        profile.set("PHONE_PHYSICAL_SLOTS",std::to_string(count).c_str());
+    }
+#endif
+    DFlash draft;
+    const char *physicalSlots=getenv("PHONE_PHYSICAL_SLOTS");
+    const int requestedDepth=tunedLongDecode && !_customDraftDepth ? 3 : _draftDepth;
+    const int depth=std::min(requestedDepth,physicalSlots?atoi(physicalSlots)/8-1:requestedDepth);
+    bool useDraft=!prefillOnly && !verifying && !forcePlainDecode && bool(_draftModel) && depth>0 &&
+        [request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue]==0;
+    // A streaming suffix can rebuild the sliding draft state without reading
+    // the entire restored target prefix through the draft head.
+    std::vector<uint8_t> draftState;
+    if (useDraft && reused) {
+        draftState=readDraftPrefix(source,draftKey(_draftIdentity,ids,reused));
+        const bool seed=(tunedLongDecode || forceDraftSeed) && uncachedTokens>=2048;
+        useDraft=!draftState.empty() || seed;
+    }
+    const bool rollback=useDraft || verifying || savedReplay || forceReplay;
+    const bool replayLayout=rollback && !getenv("PHONE_STATE_SNAPSHOTS");
+    if(replayLayout && reused && !savedReplay)
+        profile.set("PHONE_FLASH_IMPORT_PLAIN_RECURRENT","1");
+#if TARGET_OS_IOS
+    bool retainShortBanks=false;
+    // Reuse immutable expert weights on eligible short DFlash requests. The
+    // next request still restores its own routing history from its prefix.
+    if (useDraft && ids.size()+size_t(budget)<=512 &&
             [_hyperconnectionPrecision isEqualToString:@"q8"] &&
             physicalSlots && atoi(physicalSlots)==64 &&
             getenv("PHONE_RESIDENT64") && !getenv("PHONE_FLASH_RESIDENTS") &&
             getenv("PHONE_DFLASH_REPLAY_CONV") && !getenv("PHONE_FLASH_SLOT_PLAN") &&
-            NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30) &&
-            os_proc_available_memory()>=5750000000ULL) {
-        if (const char *slots=getenv("PHONE_FLASH_DFLASH_SLOT_PLAN")) {
+            NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30)) {
+        const char *slots=getenv("PHONE_FLASH_DFLASH_SLOT_PLAN");
+        const auto available=os_proc_available_memory();
+        const bool fits=available>=5'750'000'000ULL ||
+            (_automaticShortBankReuse && available>=850'000'000ULL && millie_flash_has_retained_slot_plan(slots));
+        if (slots && fits) {
             profile.set("PHONE_FLASH_SLOT_PLAN",slots);
             profile.set("PHONE_SPLIT_HOT_DOWN","1");
+            if (_automaticShortBankReuse) {
+                profile.set("PHONE_RETAIN_WEIGHTS","1");
+                retainShortBanks=true;
+            }
         }
     }
+    if (_automaticShortBankReuse && !retainShortBanks)millie_flash_drop_retained_expert_banks();
 #endif
+    if(!profile.previous.empty())ggml_metal_env_reset();
+    const auto contextStart=Clock::now();
     Sequence sequence;
     millie_flash_reset_router();
     auto cp=llama_context_default_params();
     // Size the graph for the largest batch this suffix can actually submit.
     // Reserve less live-prefill workspace when this request also needs the
     // archive gather buffers. The cold path keeps its larger initial batches.
-    const int liveBatchLimit=wideArchive?std::min(_liveBatchLimit,512):_liveBatchLimit;
+    int liveBatchLimit=wideArchive?std::min(_liveBatchLimit,512):_liveBatchLimit;
+#if TARGET_OS_IOS
+    // Avoid splitting a live suffix that fits in one larger batch. Keep its
+    // workspace bounded when there is also a streamed archive or less headroom.
+    if (wideQ8Prefill && !wideArchive && ids.size()<=8192 && uncachedTokens>size_t(liveBatchLimit) &&
+            (uncachedTokens<=2048 || _ipadWidePrefill) &&
+            NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30) && os_proc_available_memory()>=5'500'000'000ULL) {
+        liveBatchLimit=2048;
+    }
+#endif
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY) && TARGET_OS_IOS
+    if (NSNumber *rows=request[@"benchLivePrefillRows"]; rows && wideQ8Prefill && !wideArchive &&
+            NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30)) {
+        liveBatchLimit=std::clamp(rows.intValue,512,2048);
+    }
+#endif
     const size_t liveRows=reused<8192?std::min<size_t>(8192-reused,liveBatchLimit):0;
     const size_t archiveRows=wideArchive?archivePrefillWidth:ids.size()>65536?32:4;
-    const bool widePrefill=_bf16Prefill || _wideQ8Prefill;
+    const bool widePrefill=_bf16Prefill || wideQ8Prefill;
     const auto prefillWidth=uint32_t(std::clamp<size_t>(ids.size()-reused,5,std::max({size_t(5),liveRows,archiveRows})));
     cp.n_ctx=8256;cp.n_batch=widePrefill?prefillWidth:64;cp.n_ubatch=widePrefill?prefillWidth:5;cp.n_threads=4;cp.n_threads_batch=_prefillThreads;
     if (wideArchive)cp.n_ctx=(compactArchive?2048:8192)+archivePrefillWidth+64;
-    if(_compactExpertBanks || speculative || verifying){
+    if(_compactExpertBanks || rollback){
         // The archive takes over at 8192. A shorter bounded request needs only
         // its live tokens and one batch of padding in the KV allocation.
-        const size_t liveTokens=ids.size()+std::max(size_t(budget),trajectorySize)+cp.n_ubatch+(speculative || verifying?8:0);
+        const size_t liveTokens=ids.size()+std::max(size_t(budget),trajectorySize)+cp.n_ubatch+(rollback?8:0);
         if(liveTokens<8192)cp.n_ctx=uint32_t((liveTokens+255)/256*256);
     }
-    cp.n_rs_seq=speculative || verifying?5:0;
-    cp.n_outputs_max=cp.n_outputs_max_per_seq=speculative || verifying?5:1;
-    if (speculative || verifying) {
+    cp.n_rs_seq=rollback?5:0;
+    cp.n_outputs_max=cp.n_outputs_max_per_seq=rollback?5:1;
+    if (rollback) {
         cp.n_ubatch=std::max(cp.n_ubatch,7u);
         cp.n_batch=std::max(cp.n_batch,cp.n_ubatch);
     }
     cp.type_k=cp.type_v=GGML_TYPE_Q8_0;cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_ENABLED;
     sequence.ctx=llama_init_from_model(_model,cp);
     if(!sequence.ctx)throw std::runtime_error("Could not open Flash sequence");
-    if (speculative) {
+    const auto draftStart=Clock::now();
+    if (useDraft) {
         draft.open(sequence.ctx,_draftModel,ids.size(),budget,cp.n_ubatch);
         if (!draftState.empty() &&
             llama_state_seq_set_data(draft.ctx,draftState.data(),draftState.size(),0)!=draftState.size()) {
-            speculative=false;
+            useDraft=false;
         }
-        if(speculative)sequence.draft=&draft;
+        if(useDraft)sequence.draft=&draft;
     }
+    const bool speculative=generate && useDraft;
+    const auto prefixStart=Clock::now();
     const auto snapshotDraft=[&](const fs::path &path,const Tokens &tokens) {
-        if (speculative) saveDraftPrefix(path,draftKey(_draftIdentity,tokens,tokens.size()),draft);
+        std::ofstream layout(path/recurrentLayout,std::ios::trunc);
+        layout<<(replayLayout?"replay":"plain")<<'\n';
+        layout.close();
+        if(!layout)throw std::runtime_error("Could not save Flash recurrent layout");
+        if (useDraft) saveDraftPrefix(path,draftKey(_draftIdentity,tokens,tokens.size()),draft);
     };
     sequence.batch=llama_batch_ext_init(sequence.ctx);
     if(!sequence.batch)throw std::runtime_error("Could not allocate Flash input batch");
@@ -906,10 +1097,23 @@ struct Sequence {
     }
     if(size_t(pos)!=reused)throw InvalidSavedPrefix("Inconsistent Flash prefix");
     const int seedCount=std::max(flash_preview::trained_seed_count,flash_preview::resident_count(64));
+    const auto seedStart=Clock::now();
     std::vector<uint8_t> seeds(39*seedCount);
     // A restored prefix supplies expert IDs. The new sequence still needs their weights.
     phone_flash_prompt_seeds(seeds.data(),seedCount);
+    struct PLEPrefetch {
+        bool active=false;
+        void finish() { if(active){millie_flash_cancel_ple();active=false;} }
+        ~PLEPrefetch(){finish();}
+    } plePrefetch;
+    const int liveEnd=std::min<int>(8192,ids.size());
+    if(wideQ8Prefill && getenv("PHONE_WIDE_PLE_PREFETCH") && liveEnd-pos>8){
+        plePrefetch.active=true;
+        millie_flash_prefetch_ple(_model,ids.data(),liveEnd,pos);
+        millie_flash_wait_ple(std::min(liveBatchLimit,liveEnd-pos));
+    }
     phone_begin_seeded_prompt(_model,seeds.data(),seeds.size(),true);
+    const auto forwardStart=Clock::now();
     // Save stable boundaries during this forward pass. Cloned snapshots keep
     // their own archive extents when a later turn advances the working copy.
     std::map<int,std::vector<fs::path>> captures;
@@ -927,16 +1131,17 @@ struct Sequence {
     std::unique_ptr<WorkingDirectory> inputBlock;
     while(pos<int(ids.size()) && ![self stopRequested]){
         // Bound the archived query union and leave room for the four live tail rows.
-        const int archiveWidth=wideArchive && int(ids.size())-pos>=archivePrefillWidth ? archivePrefillWidth :
-            widePrefill && pos>=65536 ? 32 : 4;
-        const int count=widePrefill && pos<8192?std::min(liveBatchLimit,8192-pos):archiveWidth-pos%archiveWidth;
+        const bool wideBatch=wideArchive && int(ids.size())-pos>=minArchiveRows;
+        const int archiveWidth=wideBatch ? archivePrefillWidth : widePrefill && pos>=65536 ? 32 : 4;
+        const int archiveCount=relativeArchive && wideBatch && pos%4==0 ? archiveWidth : archiveWidth-pos%archiveWidth;
+        const int count=widePrefill && pos<8192?std::min(liveBatchLimit,8192-pos):archiveCount;
         int end=std::min(pos+count,int(ids.size()));
         auto next=captures.upper_bound(pos);
         if(next!=captures.end())end=std::min(end,next->first);
         if(end-pos>4 && end-pos<=8)end=pos+4;
         // A short suffix can otherwise need four rows of winners in the smaller bank.
         if (_compactExpertBanks && end-pos<=8) end=pos+1;
-        sequence.step(ids.data()+pos,pos,end-pos,generate && end==int(ids.size()));
+        sequence.step(ids.data()+pos,pos,end-pos,generate && !prefillOnly && end==int(ids.size()));
         const bool archivedBoundary=end>=8192 && end%archiveWidth==0;
         const bool completeBlock=turnEnd>=8192 ? archivedBoundary : (end-pos==count && count>8);
         pos=end;
@@ -971,16 +1176,30 @@ struct Sequence {
         }
     }
     llama_synchronize(sequence.ctx);
+    plePrefetch.finish();
     if(_cancelled)return @{@"completed":@NO,@"estimatedTokens":@0};
     const auto prefillDone=Clock::now();
+    NSDictionary *prefillPhases=@{
+        @"requestSetup":@(since(start,contextStart)), @"targetContext":@(since(contextStart,draftStart)),
+        @"draftContext":@(since(draftStart,prefixStart)), @"openPrefix":@(since(prefixStart,seedStart)),
+        @"startExpertSeeding":@(since(seedStart,forwardStart)), @"promptForward":@(since(forwardStart,prefillDone))
+    };
+    NSString *resolvedPrefill=widePrefill ? @"wide" : @"narrow";
     const uint64_t prefillRead=phone_pread_bytes()-readStart;
     uint64_t waitStart=0,routeStart=0,trafficStart=0;
     phone_routing_cost(&waitStart,&routeStart,&trafficStart);
     uint64_t encodeStart=0,gpuStart=0,execStart=0;
     phone_pipeline_times(&encodeStart,&gpuStart,&execStart);
     auto millis=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    if(prefillOnly){
+        sequence.complete=true;
+        return @{@"completed":@YES,@"promptTokens":@(pos),@"promptTokensDecoded":@(pos-reused),
+                 @"promptTokensReused":@(reused),@"promptEvalMillis":@(millis),@"prefillMode":resolvedPrefill,
+                 @"prefillPhases":prefillPhases,@"prefillBatchRows":@(cp.n_ubatch),@"prefillReadBytes":@(prefillRead)};
+    }
     if(!generate){
         if(pos!=int(reused) && !millie_flash_save_prefix(sequence.ctx,ids.data(),pos))throw std::runtime_error("Could not save Flash prefix");
+        snapshotDraft(work.path,ids);
         work.publish(dest,ids);
         sequence.complete=true;
         if(dest==_pendingChat)_pendingPrefix.reset();
@@ -1018,6 +1237,22 @@ struct Sequence {
             else unsetenv("PHONE_FLASH_ACTIVE_RANK");
         }
     } decodePhase;
+    FlashRequestProfile decodeProfile(false,false,false);
+    bool batchRba=tunedLongDecode && speculative && getenv("PHONE_PAPER_RBA");
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
+    if(NSNumber *requested=request[@"benchBatchRBA"])batchRba=[requested boolValue] && (verifying || speculative);
+    if([request[@"benchTiledRBA"] boolValue])decodeProfile.set("PHONE_RBA_TILE_ADMIT","1");
+#endif
+    if(tunedLongDecode)decodeProfile.set("PHONE_RBA_TILE_ADMIT","1");
+    if(batchRba) {
+        decodeProfile.set("PHONE_BATCH_RBA","1");
+        decodeProfile.set("MILLIE_MTP_BATCH_RBA_GPU_MOMENTS","1");
+        decodeProfile.set("PHONE_INTERLEAVED_ARCHIVE_PREFILL","1");
+        decodeProfile.clear("PHONE_PARTIAL_ARCHIVE_GPU_COPY");
+    } else if(wideQ8Prefill && speculative && !tunedLongDecode && getenv("PHONE_DFLASH_REPLAY_CONV")) {
+        decodeProfile.set("PHONE_PARTIAL_ARCHIVE_GPU_COPY","1");
+    }
+    if(!decodeProfile.previous.empty())ggml_metal_env_reset();
 #if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
     if (verifying) {
         // Each block is evaluated and fully committed, so the next block sees
@@ -1064,6 +1299,7 @@ struct Sequence {
             (void)llama_get_logits_ith(sequence.ctx,width-1);
             const auto t3=Clock::now();
             phone_flash_verify_commit(width,width);
+            if(batchRba)phone_history_commit_rba_batch(width);
             beginMs+=since(t0,t1);processMs+=since(t1,t2);syncMs+=since(t2,t3);commitMs+=since(t3,Clock::now());
             const double ms=since(t0,Clock::now());
             blockMillis.push_back(ms);total+=ms;
@@ -1101,6 +1337,7 @@ struct Sequence {
                  @"verifyIOWaitMillis":@([&]{uint64_t w=0,r=0,t=0;phone_routing_cost(&w,&r,&t);return (w-w0)/1000.0;}()),
                  @"promptEvalMillis":@(millis),@"promptTokens":@(ids.size()),
                  @"promptTokensDecoded":@(ids.size()-reused),@"promptTokensReused":@(reused),
+                 @"prefillMode":resolvedPrefill,@"prefillPhases":prefillPhases,@"prefillBatchRows":@(cp.n_ubatch),
                  @"prefillReadBytes":@(prefillRead)};
     }
 #endif
@@ -1191,6 +1428,7 @@ struct Sequence {
             const auto commitStart=Clock::now();
             phaseSample+=since(sampleStart,commitStart);
             phone_flash_verify_commit(used,width);
+            if(batchRba)phone_history_commit_rba_batch(used);
             if (used<width && !llama_memory_seq_rm(llama_get_memory(sequence.ctx),0,pos+used,-1))
                 throw std::runtime_error("Could not roll back DFlash verification");
             if (!llama_memory_seq_rm(llama_get_memory(draft.ctx),0,pos,-1))
@@ -1281,6 +1519,7 @@ struct Sequence {
              @"speculative":@(speculative),@"rounds":@(rounds),@"proposed":@(proposed),@"accepted":@(accepted),
              @"verifyMillis":@(verifyMillis),@"draftMillis":@(draftMillis),@"draftDepth":@(speculative?depth:0),@"depthCounts":@[@(depthPolicy.counts[0]),@(depthPolicy.counts[1]),@(depthPolicy.counts[2]),@(depthPolicy.counts[3]),@(depthPolicy.counts[4])],@"visibleTokens":@(visibleTokens), @"thinkingTokens":@(thinkingTokens), @"thinkingStarted":@(thinkingBudget>0),
              @"thinkingForcedClosed":@(forcedClose), @"thinkingClosedNaturally":@(thinkingBudget>0 && !thinking && !forcedClose),
+             @"prefillMode":resolvedPrefill,@"prefillPhases":prefillPhases,@"prefillBatchRows":@(cp.n_ubatch),
              @"modelLoadMillis":@0,@"promptEvalMillis":@(millis),@"promptTokens":@(ids.size()),
              @"promptTokensDecoded":@(ids.size()-reused),@"promptTokensReused":@(reused)};
 }

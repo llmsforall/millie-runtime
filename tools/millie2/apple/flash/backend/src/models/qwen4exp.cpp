@@ -5,7 +5,12 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cinttypes>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include "ggml-alloc.h"
 #include "flash-preview-routing.h"
 static ggml_tensor *flash_first_history() {
@@ -135,6 +140,7 @@ void flash_resident_mask(int il,const float *prediction,unsigned *mask) {
 }
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
+bool phone_gather_rows(const void *base,size_t stride,size_t row_bytes,const int32_t *rows,size_t count,void *out);
 #endif
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -898,7 +904,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        if(getenv("PHONE_PAPER_RBA") && n_tokens==1 && il+1<n_layer && !hparams.is_recr(il+1) &&
+        if(getenv("PHONE_PAPER_RBA") && (n_tokens==1 || (getenv("PHONE_BATCH_RBA") || getenv("MILLIE_MAC_MTP_BATCH_RBA_ACTIVE"))) && il+1<n_layer && !hparams.is_recr(il+1) &&
            hparams.dsv4_compress_ratios[il+1]>0 && inp_kpool)
             begin_rba(mctx_hyb,inp_kpool,res_hc,inp_pos,il+1);
 
@@ -1444,14 +1450,23 @@ static bool phone_use_rba(const llama_ubatch &batch){
     return getenv("PHONE_PAPER_RBA") && getenv("PHONE_GENERATING_RBA") && flash_history::pools &&
            batch.pos && batch.n_tokens==1 && phone_history_logical_end(batch)>65536;
 }
+static bool phone_use_batch_rba(const llama_ubatch &batch){
+    return getenv("PHONE_PAPER_RBA") && getenv("PHONE_GENERATING_RBA") &&
+           (getenv("PHONE_BATCH_RBA") || getenv("MILLIE_MAC_MTP_BATCH_RBA_ACTIVE")) && flash_history::pools &&
+           batch.pos && batch.n_tokens>1 && batch.n_tokens<=5 &&
+           phone_history_logical_end(batch)>65536;
+}
 static int phone_absolute_kv(const llama_ubatch &batch){
     if(!getenv("PHONE_HISTORY_EXACT") || !batch.pos || !flash_history::pools)return 0;
     const int end=phone_history_logical_end(batch);
+    // Graph reservation uses placeholder positions before the live tail is evaluated.
+    if (end<=4*flash_history::pools) return 0;
     return (end+255)/256*256;
 }
 static int phone_absolute_pools(const llama_ubatch &batch){
     if(!getenv("PHONE_HISTORY_EXACT") || !batch.pos || !flash_history::pools)return 0;
     const int end=phone_history_logical_end(batch);
+    if (end<=4*flash_history::pools) return 0;
     return std::max(64,((end/4+1+63)/64)*64);
 }
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
@@ -1504,6 +1519,7 @@ public:
         bool res = true;
 
         res &= archived_pools == flash_history::pools && paper_rba==phone_use_rba(params.ubatch);
+        res &= batch_rba==phone_use_batch_rba(params.ubatch);
         res &= absolute_kv==phone_absolute_kv(params.ubatch) && absolute_pools==phone_absolute_pools(params.ubatch);
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
@@ -1520,6 +1536,7 @@ public:
     int archived_pools=flash_history::pools;
     ggml_tensor *top_history=nullptr;
     bool ordered_history=false,paper_rba=false;
+    bool batch_rba=false;
     ggml_tensor *archive_mask=nullptr;
     ggml_tensor *sparse_rows=nullptr;
     ggml_tensor *visible_mask=nullptr;
@@ -1554,6 +1571,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
     inp->paper_rba=phone_use_rba(ubatch);
+    inp->batch_rba=phone_use_batch_rba(ubatch);
     inp->absolute_kv=phone_absolute_kv(ubatch);inp->absolute_pools=phone_absolute_pools(ubatch);
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->n_kv = mctx_idx->get_n_kv();
@@ -1688,14 +1706,15 @@ static ggml_tensor *flash_live_scores(ggml_context *ctx,ggml_tensor *q,ggml_tens
 }
 void llama_model_qwen4exp::graph::begin_rba(const llama_memory_hybrid_idx_context *memory,
         llm_graph_input_kpool *input,ggml_tensor *entry,ggml_tensor *position,int il){
-    if(!input->paper_rba)return;
+    if(!input->paper_rba && !input->batch_rba)return;
+    const int queries=input->batch_rba?int(n_tokens):1;
     const auto &dest=model.layers[il];
     auto *mixed=build_hc_mix(entry,dest.hc_attn_norm,dest.hc_attn_down,dest.hc_attn_up,
                             nullptr,dest.hc_attn_down_inject,il).cur;
     auto *q=build_lora_mm(dest.index_q_proj,mixed);
-    q=ggml_reshape_3d(ctx0,q,hparams.indexer_head_size,hparams.indexer_n_head,1);
+    q=ggml_reshape_3d(ctx0,q,hparams.indexer_head_size,hparams.indexer_n_head,queries);
     q=build_rope(build_norm(q,dest.index_q_norm,nullptr,LLM_NORM_RMS,il),position,il);
-    auto *weights=ggml_fill(ctx0,ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,hparams.indexer_n_head,1),
+    auto *weights=ggml_fill(ctx0,ggml_new_tensor_2d(ctx0,GGML_TYPE_F32,hparams.indexer_n_head,queries),
                             1.f/sqrtf(float(hparams.indexer_head_size)));
     auto &hist=flash_history::layers.at(il);
     if(!input->archive_mask)
@@ -1707,6 +1726,32 @@ void llama_model_qwen4exp::graph::begin_rba(const llama_memory_hybrid_idx_contex
     live=ggml_reshape_3d(ctx0,live,128,1,input->pool_cells->ne[0]);
     auto *live_score=flash_live_scores(ctx0,q,live,weights,input->pool_mask);
     auto *all=ggml_concat(ctx0,arch_score,live_score,0);
+    if(input->batch_rba){
+        auto *unbiased=flash_top_blocks(ctx0,all,512,true,true);
+        ggml_tensor *sums=nullptr;
+        if(getenv("MILLIE_MTP_BATCH_RBA_GPU_MOMENTS")){
+            auto metal=[](ggml_tensor*,int,int,void*){GGML_ABORT("Metal RBA moments required");};
+            const int64_t tiles=(all->ne[0]+1023)/1024;
+            for(int row=0;row<queries;++row){
+                auto *values=ggml_view_2d(ctx0,all,all->ne[0],1,all->nb[1],row*all->nb[1]);
+                auto *at=ggml_view_1d(ctx0,position,1,row*position->nb[0]);
+                ggml_tensor *args[]={values,at};
+                auto *moments=ggml_custom_4d(ctx0,GGML_TYPE_F32,tiles,2,1,1,args,2,metal,1,nullptr);
+                moments->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424d4d;
+                auto *pair=ggml_reshape_2d(ctx0,ggml_sum_rows(ctx0,moments),2,1);
+                sums=sums?ggml_concat(ctx0,sums,pair,1):pair;
+            }
+        }
+        ggml_tensor *sources[]={all,position,unbiased,sums};
+        auto *plan=ggml_custom_4d(ctx0,GGML_TYPE_I32,16387,queries,1,1,sources,sums?4:3,flash_history::rba_batch_admit,1,&hist);
+        // Run the host admission inside the metal archive pipeline so
+        // inter-layer expert forecasts stay in the same scheduled graph.
+        plan->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424134;
+        ggml_set_name(plan,"mtp_rba_provisional_admissions");
+        rba_admission[il]=plan;
+        ggml_build_forward_expand(gf,plan);
+        return;
+    }
     ggml_tensor *nominations=nullptr;
     if(getenv("PHONE_RBA_GPU_ADMIT")){
         auto metal=[](ggml_tensor*,int,int,void*){GGML_ABORT("Metal RBA admission required");};
@@ -1931,6 +1976,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         }
         auto *mask=inp_kpool->archive_mask;
         auto *index=ggml_view_3d(ctx0,hist.pooled,hist.pooled->ne[0],1,flash_history::pools,hist.pooled->nb[1],hist.pooled->nb[2],0);
+        if(inp_kpool->batch_rba && rba_admission[il] && index->type==GGML_TYPE_I8){
+            auto fallback=[](ggml_tensor *,int,int,void *){GGML_ABORT("Metal speculative RBA ranking required");};
+            auto *plans=rba_admission[il];
+            ggml_tensor *selected=nullptr;
+            for(int64_t row=0;row<n_tokens;++row){
+                auto *plan=ggml_view_1d(ctx0,plans,plans->ne[0],row*plans->nb[1]);
+                auto *query=ggml_view_3d(ctx0,q,q->ne[0],q->ne[1],1,q->nb[1],q->nb[2],row*q->nb[2]);
+                auto *live=ggml_view_2d(ctx0,score,score->ne[0],1,score->nb[1],row*score->nb[1]);
+                auto *candidate_scores=flash_archive_scores(ctx0,query,index,weights,nullptr,plan,live);
+                auto *indices=flash_top_blocks(ctx0,candidate_scores,512,true,false);
+                ggml_tensor *inputs[]={plan,indices};
+                auto *active=ggml_custom_4d(ctx0,GGML_TYPE_I32,512,1,1,1,inputs,2,fallback,1,nullptr);
+                active->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424944;
+                selected=selected?ggml_concat(ctx0,selected,active,1):active;
+            }
+            inp_kpool->ordered_history=true;
+            inp_kpool->top_history=selected;
+            return selected;
+        }
         if(getenv("PHONE_RBA_CANDIDATES") && rba_admission[il] && n_tokens==1){
             auto *candidate_ids=rba_admission[il];
             ggml_tensor *key_args[]={candidate_ids,index,pooled};
@@ -2258,8 +2322,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         }
         const bool gpu_unpack=shared && archive.disk_record_bytes && (archive.metal_prefix_pools || getenv("PHONE_HISTORY_GPU_Q6")) &&
             features%256==0 && features<=1024;
+        const bool partial_gpu_copy=getenv("PHONE_PARTIAL_ARCHIVE_GPU_COPY") && getenv("PHONE_GENERATING_RBA") &&
+            archive.metal_prefix_pools>0 && archive.mapped_kv!=MAP_FAILED && !getenv("PHONE_HISTORY_STAGED_COPY");
         const bool gpu_copy=shared && q->ne[2]>1 && k->type==GGML_TYPE_Q8_0 && !archive.disk_record_bytes &&
-            archive.gpu_kv && archive.gpu_kv->type==GGML_TYPE_I8 && archive.metal_prefix_pools>=flash_history::pools &&
+            archive.gpu_kv && archive.gpu_kv->type==GGML_TYPE_I8 &&
+            (archive.metal_prefix_pools>=flash_history::pools || partial_gpu_copy) &&
             !archive.sets && !getenv("PHONE_GROUP_ARCHIVE_PREFILL");
         const bool prefill_bank=getenv("PHONE_STABLE_ARCHIVE_PREFILL")!=nullptr;
         const bool stable=!sliced && getenv("PHONE_STABLE_ARCHIVE_BANK") && listed && (!gpu_unpack || archive.metal_prefix_pools) &&
@@ -2386,7 +2453,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    // A wide batch attends through the dense kernels: they skip the masked keys at the
+    // cost of scoring them, and the tensor-core path outruns the sparse vector kernels.
+    const bool dense = n_tokens > 8 && getenv("PHONE_WIDE_DENSE_ATTN");
+    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, dense ? 0 : n_sel, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output
@@ -3049,6 +3119,7 @@ public:
 
     ggml_tensor *gathered=nullptr;
     std::vector<float> row_values;
+    std::vector<uint8_t> raw_rows;
 
     const llama_model & model;
 
@@ -3058,6 +3129,122 @@ public:
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
 };
+
+// The PLE rows of one token: hash its n-gram context into one row per head.
+// prev(s) is the token s positions back, or a negative id when there is none.
+template <class Prev>
+static void qwen4exp_ple_rows(const llama_hparams & hparams, llama_token token, Prev prev, int32_t * out) {
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+    const int64_t eos      = hparams.ple_eos_token_id;
+    // an EOS in the window resets everything at or before it
+    // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
+    // the EOS of the token itself does not cut its own context, as in the reference
+    std::array<int64_t, LLAMA_MAX_PLE_NGRAM> ctx{};
+    ctx[0] = token;
+    bool cut = false;
+    for (int64_t s = 1; s < n_gram; ++s) {
+        const llama_token t = cut ? LLAMA_TOKEN_NULL : prev(s);
+        cut = cut || t < 0 || t == eos;
+        ctx[s] = cut ? eos : t;
+    }
+    for (int64_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram; ++g) {
+            const int64_t h_i = base + g;
+            out[h_i] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+        }
+    }
+}
+
+#ifdef __APPLE__
+// Reads the PLE rows of a whole prompt in the background, in position order, while the
+// seed experts load and earlier batches run. A batch then waits only for its own rows.
+namespace {
+struct ple_prefetch {
+    std::mutex lock;
+    std::condition_variable ready;
+    std::thread worker;
+    std::atomic<bool> stop{false};
+    const llama_model * model = nullptr;
+    int64_t first = 0, count = 0, done = 0, heads = 0;
+    size_t row_bytes = 0;
+    bool failed = false;
+    std::vector<int32_t> idx;
+    std::vector<uint8_t> rows;
+
+    ~ple_prefetch() { cancel(); }
+
+    void cancel() {
+        stop = true;
+        if (worker.joinable()) worker.join();
+        stop = false;
+        std::lock_guard<std::mutex> hold(lock);
+        model = nullptr; count = done = 0; failed = false;
+        idx.clear(); rows.clear();
+    }
+    // The row of token position pos and head h when the prefetch holds it under the same index.
+    const uint8_t * row(const llama_model & m, int64_t pos, int64_t h, int32_t index) {
+        if (model != &m || pos < first || pos >= first + count) return nullptr;
+        const int64_t j = pos - first;
+        std::unique_lock<std::mutex> hold(lock);
+        ready.wait(hold, [&] { return done > j || failed; });
+        if (failed || idx[j*heads + h] != index) return nullptr;
+        return rows.data() + (j*heads + h)*row_bytes;
+    }
+};
+ple_prefetch & ple_prefetcher() {
+    static ple_prefetch state;
+    return state;
+}
+}
+
+extern "C" void millie_flash_cancel_ple() { ple_prefetcher().cancel(); }
+
+extern "C" void millie_flash_prefetch_ple(const llama_model * model, const int32_t * ids, int n_ids, int first) {
+    auto & state = ple_prefetcher();
+    state.cancel();
+    const auto & hparams = model->hparams;
+    const ggml_tensor * table = model->per_layer_tok_embd;
+    if (!table || !table->data || hparams.ple_n_heads <= 0 || first >= n_ids) return;
+    const int64_t heads = hparams.ple_n_heads;
+    state.model = model;
+    state.first = first;
+    state.count = n_ids - first;
+    state.heads = heads;
+    state.row_bytes = ggml_row_size(table->type, table->ne[0]);
+    state.idx.resize(state.count*heads);
+    for (int64_t j = 0; j < state.count; ++j) {
+        const int64_t pos = first + j;
+        qwen4exp_ple_rows(hparams, ids[pos], [&](int64_t s) { return pos - s >= 0 ? ids[pos - s] : LLAMA_TOKEN_NULL; },
+                          state.idx.data() + j*heads);
+    }
+    state.rows.resize(state.idx.size()*state.row_bytes);
+    state.worker = std::thread([&state, table] {
+        constexpr int64_t chunk = 128;
+        for (int64_t start = 0; start < state.count && !state.stop; start += chunk) {
+            const int64_t n = std::min(chunk, state.count - start);
+            const bool ok = phone_gather_rows(table->data, table->nb[1], state.row_bytes, state.idx.data() + start*state.heads,
+                                              n*state.heads, state.rows.data() + start*state.heads*state.row_bytes);
+            std::lock_guard<std::mutex> hold(state.lock);
+            if (!ok) { state.failed = true; state.ready.notify_all(); return; }
+            state.done = start + n;
+            state.ready.notify_all();
+        }
+    });
+}
+// Wait until the rows of the first count prompt tokens are in, so that the expert seed
+// reads queued next do not compete with the first batch's PLE reads.
+extern "C" void millie_flash_wait_ple(int count) {
+    auto & state = ple_prefetcher();
+    std::unique_lock<std::mutex> hold(state.lock);
+    state.ready.wait(hold, [&] { return state.failed || state.done >= std::min<int64_t>(count, state.count); });
+}
+#endif
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const auto & hparams = model.hparams;
@@ -3076,8 +3263,6 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
-    const int64_t per_gram = hparams.ple_heads_per_ngram;
-    const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
     std::vector<int32_t> idx(n_heads * n_tokens);
@@ -3093,34 +3278,36 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
 
     for (int64_t i = 0; i < n_tokens; ++i) {
-        // an EOS in the window resets everything at or before it
-        // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
-        // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
-        ctx[0] = tok_of(i);
-        bool cut = false;
-        for (int64_t s = 1; s < n_gram; ++s) {
-            // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = cut ? eos : t;
-        }
-
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-            }
-        }
+        // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
+        qwen4exp_ple_rows(hparams, tok_of(i), [&](int64_t s) { return prev[i*n_prev + (n_prev - s)]; }, idx.data() + i*n_heads);
     }
 
-    {
+    // A wide batch reads its rows with concurrent aligned reads. Faulting thousands of
+    // random rows of the mapped table one by one waits on each SSD request in turn.
+    const char *read_rows=nullptr;
+#ifdef __APPLE__
+    if(gathered && n_tokens>8 && getenv("PHONE_WIDE_PLE_PREFETCH")){
+        auto *table=model.per_layer_tok_embd;
+        const size_t row_bytes=ggml_row_size(table->type,table->ne[0]);
+        raw_rows.resize(row_bytes*idx.size());
+        std::vector<int32_t> missing_rows;
+        std::vector<size_t> missing_at;
+        auto &prefetched=ple_prefetcher();
+        for(int64_t i=0;i<n_tokens;++i){
+            for(int64_t h=0;h<n_heads;++h){
+                const size_t at=i*n_heads+h;
+                if(const uint8_t *row=prefetched.row(model,ubatch->pos[i],h,idx[at]))memcpy(raw_rows.data()+at*row_bytes,row,row_bytes);
+                else{missing_rows.push_back(idx[at]);missing_at.push_back(at);}
+            }
+        }
+        std::vector<uint8_t> fetched(missing_rows.size()*row_bytes);
+        if(missing_rows.empty() || phone_gather_rows(table->data,table->nb[1],row_bytes,missing_rows.data(),missing_rows.size(),fetched.data())){
+            for(size_t k=0;k<missing_at.size();++k)memcpy(raw_rows.data()+missing_at[k]*row_bytes,fetched.data()+k*row_bytes,row_bytes);
+            read_rows=reinterpret_cast<const char *>(raw_rows.data());
+        }
+    }
+#endif
+    if(!read_rows){
         ggml_tensor * ple = model.per_layer_tok_embd;
 
         const bool prefetch = model.can_prefetch.count(ple);
@@ -3135,10 +3322,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         const bool q2=table->type==GGML_TYPE_I8 && table->ne[0]==40 && getenv("PHONE_FLASH_ROUTER");
         GGML_ASSERT(table->data && (q2 || (convert && table->ne[0]==gathered->ne[0])));
         const size_t dim=gathered->ne[0];
+        const size_t row_bytes=ggml_row_size(table->type,table->ne[0]);
         row_values.resize(dim*idx.size());
         auto fetch=[&](size_t i){
             GGML_ASSERT(idx[i]>=0 && idx[i]<table->ne[1]);
-            const auto *src=(const char *)table->data+idx[i]*table->nb[1];
+            const auto *src=read_rows?read_rows+i*row_bytes:(const char *)table->data+idx[i]*table->nb[1];
             if(q2) {
                 const auto *codes=reinterpret_cast<const uint8_t *>(src);
                 for(size_t group=0;group<4;++group) {

@@ -1104,6 +1104,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
 }
 
 bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id) {
+    const bool import_plain = rs_replay && std::getenv("PHONE_FLASH_IMPORT_PLAIN_RECURRENT");
     for(auto &cell:cells)cell.delta_previous=cell.delta_current=0;
     if (dest_seq_id != -1) {
         // single sequence
@@ -1136,7 +1137,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
                 return false;
             }
 
-            if (rs_replay) {
+            if (rs_replay && !import_plain) {
                 io.read(&rs_pend[i], sizeof(rs_pend[i]));
             }
 
@@ -1202,7 +1203,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
                 tail = i;
             }
 
-            if (rs_replay) {
+            if (rs_replay && !import_plain) {
                 io.read(&cell.rs_pend, sizeof(cell.rs_pend));
             }
         }
@@ -1239,6 +1240,33 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         return false;
     }
 
+    const bool import_plain = rs_replay && std::getenv("PHONE_FLASH_IMPORT_PLAIN_RECURRENT");
+    const auto read_window = [&](ggml_tensor *tensor, uint64_t saved_bytes, size_t columns) {
+        const size_t row_bytes = tensor->nb[1];
+        if (!import_plain) {
+            if (saved_bytes != row_bytes) return false;
+            if (cell_count) io.read_tensor(tensor, head * row_bytes, cell_count * row_bytes);
+            return true;
+        }
+        const size_t expanded_columns = columns + n_rs_seq + 1;
+        if (tensor->type != GGML_TYPE_F32 || !columns ||
+            tensor->ne[0] % expanded_columns != 0) return false;
+        const size_t channels = tensor->ne[0] / expanded_columns;
+        if (saved_bytes != channels * columns * sizeof(float)) return false;
+        std::vector<float> old_row(channels * columns);
+        std::vector<float> replay_row(tensor->ne[0], 0.0f);
+        for (uint32_t cell = 0; cell < cell_count; ++cell) {
+            io.read(old_row.data(), saved_bytes);
+            for (size_t column = 0; column < columns; ++column) {
+                for (size_t channel = 0; channel < channels; ++channel) {
+                    replay_row[column * channels + channel] = old_row[channel * columns + column];
+                }
+            }
+            ggml_backend_tensor_set(tensor, replay_row.data(), (head + cell) * row_bytes, row_bytes);
+        }
+        return true;
+    };
+
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
     for (uint32_t il = 0; il < n_layer; ++il) {
         // skip null layers
@@ -1256,28 +1284,18 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         // Read row size of key
         uint64_t r_size_row_ref;
         io.read(&r_size_row_ref, sizeof(r_size_row_ref));
-        const size_t r_size_row = r_l[il]->nb[1];
-        if (r_size_row != r_size_row_ref) {
-            LLAMA_LOG_ERROR("%s: mismatched r row size (%zu != %zu, layer %d)\n", __func__, r_size_row, (size_t) r_size_row_ref, il);
+        if (!read_window(r_l[il], r_size_row_ref, hparams.ssm_d_conv - 1)) {
+            LLAMA_LOG_ERROR("%s: incompatible R row size for layer %d\n", __func__, il);
             return false;
-        }
-
-        if (cell_count) {
-            // Read and set the keys for the whole cell range
-            io.read_tensor(r_l[il], head * r_size_row, cell_count * r_size_row);
         }
 
         if (p_l[il] != nullptr) {
             uint64_t p_size_row_ref;
             io.read(&p_size_row_ref, sizeof(p_size_row_ref));
-            const size_t p_size_row = p_l[il]->nb[1];
-            if (p_size_row != p_size_row_ref) {
-                LLAMA_LOG_ERROR("%s: mismatched ple row size (%zu != %zu, layer %d)\n", __func__, p_size_row, (size_t) p_size_row_ref, il);
+            const size_t columns = size_t(hparams.ple_conv_kernel - 1) * hparams.ple_ngram_size;
+            if (!read_window(p_l[il], p_size_row_ref, columns)) {
+                LLAMA_LOG_ERROR("%s: incompatible PLE row size for layer %d\n", __func__, il);
                 return false;
-            }
-
-            if (cell_count) {
-                io.read_tensor(p_l[il], head * p_size_row, cell_count * p_size_row);
             }
         }
     }
@@ -1360,6 +1378,10 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
                 if (t == nullptr) continue;
 
+                if (import_plain) {
+                    if (cell_count) ggml_backend_tensor_memset(t, 0, head * t->nb[1], cell_count * t->nb[1]);
+                    continue;
+                }
                 uint64_t size_row_ref;
                 io.read(&size_row_ref, sizeof(size_row_ref));
                 if (size_row_ref != t->nb[1]) {

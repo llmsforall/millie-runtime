@@ -36,7 +36,7 @@ struct phone_decode_scope {
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
+#include <unordered_set>
 
 #if defined(__APPLE__)
 extern "C" void phone_bind_readback(void *,size_t) __attribute__((weak_import));
@@ -743,34 +743,35 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 }
 
 static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
-    std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> users;
-    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
-        ggml_tensor * node = ggml_graph_node(gf, i);
-        if (node->flags & GGML_TENSOR_FLAG_INPUT) {
-            users[node].push_back(node);
+    const char * debug_env = std::getenv("LLAMA_GRAPH_INPUT_DEBUG");
+    const bool debug = debug_env && std::atoi(debug_env) > 0;
+    std::unordered_set<const ggml_tensor *> inputs;
+    const auto add_input = [&](const ggml_tensor * tensor, const ggml_tensor * node) {
+        if (!(tensor->flags & GGML_TENSOR_FLAG_INPUT)) {
+            return;
         }
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            ggml_tensor * src = node->src[j];
-            if (!src) {
-                break;
-            }
-            if (src->flags & GGML_TENSOR_FLAG_INPUT) {
-                users[src].push_back(node);
-            }
-        }
-    }
-
-    for (const auto & [tensor, nodes] : users) {
         GGML_ASSERT(tensor->op == GGML_OP_NONE);
-        for (const ggml_tensor * node : nodes) {
+        inputs.insert(tensor);
+        if (debug) {
             LLAMA_LOG_DEBUG("%s: input tensor '%32s' [%s, ne = { %5" PRId64 ", %5" PRId64 ", %5" PRId64 ", %5" PRId64 " }] is used by node '%s' (%s)\n",
-                    __func__, tensor->name, ggml_type_name(tensor->type),
+                    "llama_graph_n_input_tensors", tensor->name, ggml_type_name(tensor->type),
                     tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3],
                     node->name, ggml_op_name(node->op));
         }
+    };
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        add_input(node, node);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * src = node->src[j];
+            if (!src) {
+                break;
+            }
+            add_input(src, node);
+        }
     }
 
-    return (int) users.size();
+    return (int) inputs.size();
 }
 
 void llama_context::sched_new(const sched_params & params) {
