@@ -43,6 +43,8 @@ extern "C" void phone_flash_prompt_seeds(uint8_t *,int);
 extern "C" void phone_begin_seeded_prompt(const llama_model *,const uint8_t *,size_t,bool);
 extern "C" void ggml_metal_env_reset(void);
 extern "C" uint64_t phone_pread_bytes();
+extern "C" void millie_flash_prefetch_ple(const llama_model *,const int32_t *,int,int);
+extern "C" void millie_flash_wait_ple(int);
 extern "C" void phone_routing_cost(uint64_t *,uint64_t *,uint64_t *);
 extern "C" void phone_pipeline_times(uint64_t *,uint64_t *,uint64_t *);
 extern "C" void phone_fill_reset();
@@ -909,6 +911,12 @@ struct Sequence {
     std::vector<uint8_t> seeds(39*seedCount);
     // A restored prefix supplies expert IDs. The new sequence still needs their weights.
     phone_flash_prompt_seeds(seeds.data(),seedCount);
+    // Read the whole prompt's PLE rows behind the seed load and the earlier batches.
+    if(widePrefill && ids.size()-size_t(pos)>8){
+        millie_flash_prefetch_ple(_model,ids.data(),int(ids.size()),pos);
+        // The seed reads overlap the first batch anyway; its PLE rows gate the batch's start.
+        millie_flash_wait_ple(std::min(liveBatchLimit,int(ids.size())-pos));
+    }
     phone_begin_seeded_prompt(_model,seeds.data(),seeds.size(),true);
     // Save stable boundaries during this forward pass. Cloned snapshots keep
     // their own archive extents when a later turn advances the working copy.

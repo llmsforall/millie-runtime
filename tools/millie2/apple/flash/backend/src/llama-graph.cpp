@@ -783,6 +783,50 @@ void phone_register_source(const void * addr,size_t len,int fd) {
     }
     phone_sources.push_back({reinterpret_cast<uintptr_t>(addr),len,own,bypass_fd,(getenv("PHONE_METAL_IO") || getenv("PHONE_VERIFY_MTLIO") || getenv("PHONE_PREFILL_MTLIO"))?phone_io_file(path):nullptr,std::getenv("PHONE_ALIGNED_READ")!=nullptr,std::getenv("PHONE_HOT_MMAP")!=nullptr,std::getenv("PHONE_MAP_READS")!=nullptr});
 }
+// Gather small rows of a mapped table with concurrent aligned reads instead of page
+// faults. A wide prompt batch needs ~16 rows per token from the 6.4 GB PLE table, and
+// faulting them one at a time on one thread is bound by the SSD's single-request latency.
+bool phone_gather_rows(const void *base,size_t stride,size_t row_bytes,const int32_t *rows,size_t count,void *out){
+    if(phone_sources.empty() || !count)return false;
+    const uintptr_t first=reinterpret_cast<uintptr_t>(base);
+    const phone_source *file=nullptr;
+    for(const auto &source:phone_sources){
+        if(first>=source.base && first-source.base<source.length){file=&source;break;}
+    }
+    if(!file)return false;
+    for(size_t i=0;i<count;++i){
+        const size_t offset=first-file->base+size_t(rows[i])*stride;
+        if(rows[i]<0 || offset+row_bytes>file->length)return false;
+    }
+    constexpr size_t block=4096;
+    constexpr int lanes=32;
+    std::atomic<size_t> next{0};
+    std::atomic<bool> failed{false};
+    std::atomic<uint64_t> bytes{0};
+    auto lane=[&]{
+        void *scratch=nullptr;
+        if(posix_memalign(&scratch,block,2*block)){failed=true;return;}
+        uint64_t read=0;
+        for(size_t i;(i=next.fetch_add(1,std::memory_order_relaxed))<count && !failed;){
+            const size_t offset=first-file->base+size_t(rows[i])*stride;
+            const size_t aligned=offset-offset%block;
+            const size_t span=(offset+row_bytes-aligned+block-1)/block*block;
+            if(span>2*block || pread(file->fd,scratch,span,aligned)<ssize_t(offset+row_bytes-aligned)){failed=true;break;}
+            memcpy(static_cast<char *>(out)+i*row_bytes,static_cast<char *>(scratch)+(offset-aligned),row_bytes);
+            read+=span;
+        }
+        bytes+=read;
+        free(scratch);
+    };
+    std::vector<std::thread> workers;
+    const int spawned=int(std::min<size_t>(lanes,count))-1;
+    workers.reserve(spawned);
+    for(int i=0;i<spawned;++i)workers.emplace_back(lane);
+    lane();
+    for(auto &worker:workers)worker.join();
+    phone_disk_bytes.fetch_add(bytes,std::memory_order_relaxed);
+    return !failed;
+}
 #include <sys/uio.h>
 static std::atomic<uint64_t> phone_edge_read_count{0},phone_edge_fallback{0};
 struct phone_fill_sample {
@@ -1136,7 +1180,6 @@ struct prefill_read_ahead {
 };
 static prefill_read_ahead prefill_reader;
 void phone_trim_prefill_reads(){prefill_reader.reset();}
-
 bool phone_prefill_read(ggml_backend_t backend,const ggml_tensor *src,ggml_tensor *dst,const std::vector<bool>&used){
     if(phone_sources.empty() || ggml_backend_dev_type(ggml_backend_get_device(backend))!=GGML_BACKEND_DEVICE_TYPE_GPU)return false;
     auto *output=static_cast<char *>(phone_shared_prefill_dst(dst));
@@ -5403,7 +5446,13 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
     prec_policy.apply(res, w);
-    if(cur->ne[1]>8 && getenv("PHONE_WIDE_FP32_INPUT"))ggml_prec_set_src(res,GGML_PREC_F32,1);
+    if(cur->ne[1]>8 && getenv("PHONE_WIDE_FP32_INPUT")){
+        // Half inputs select the tensor-core kernels. The router and the hyper-connection
+        // streams stay in f32: half streams raise the long-prompt NLL.
+        static const bool dense_half=getenv("PHONE_WIDE_DENSE_F16")!=nullptr;
+        const bool half=dense_half && !strstr(w->name,"hc_") && !strstr(w->name,"ffn_gate_inp");
+        ggml_prec_set_src(res,half?GGML_PREC_F16:GGML_PREC_F32,1);
+    }
 
     if(cur_mm->type==GGML_TYPE_F32 && ggml_is_contiguous(cur_mm) && cur_mm->ne[1]<=5 &&
        cur_mm->ne[2]==1 && cur_mm->ne[3]==1 && !model.phone_dense_tiles.empty()){
