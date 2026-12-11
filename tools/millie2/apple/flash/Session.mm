@@ -3,6 +3,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <sys/clonefile.h>
 #if TARGET_OS_IOS
+#include <sys/utsname.h>
 #include <os/proc.h>
 #endif
 #include "Model.hpp"
@@ -433,8 +434,19 @@ struct Sequence {
     _hyperconnectionPrecision=[env[@"PHONE_FLASH_HC"] copy] ?: @"source";
     _bf16Prefill=[_hyperconnectionPrecision isEqualToString:@"bf16"];
     const char *wide=getenv("MILLIE_FLASH_WIDE_PREFILL");
-    _wideQ8Prefill=[_hyperconnectionPrecision isEqualToString:@"q8"] && wide && strcmp(wide,"1")==0;
-    _liveBatchLimit=1024;
+    // Q8 prompts prefill in wide batches by default on iPads with 12 GB; MILLIE_FLASH_WIDE_PREFILL=0
+    // opts out. Phones of that size have not been measured yet.
+    bool wideByDefault=false;
+#if TARGET_OS_IOS
+    struct utsname device{};
+    wideByDefault=uname(&device)==0 && strncmp(device.machine,"iPad",4)==0 &&
+        NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30);
+#endif
+    _wideQ8Prefill=[_hyperconnectionPrecision isEqualToString:@"q8"] && (wide ? strcmp(wide,"1")==0 : wideByDefault);
+    // Wider batches read each layer's experts fewer times. 2,048 rows still fit the GPU's
+    // working set at 8K tokens of context; 3,584 rows do not.
+    _liveBatchLimit=_wideQ8Prefill ? 2048 : 1024;
+    if(const char *limit=getenv("MILLIE_FLASH_PREFILL_BATCH"))_liveBatchLimit=std::clamp(atoi(limit),64,8192);
     _prefillThreads=4;
 #if TARGET_OS_IOS
     if(profile.isFileURL){
@@ -442,6 +454,8 @@ struct Sequence {
     }
     const uint64_t ram = NSProcessInfo.processInfo.physicalMemory;
     if (_wideQ8Prefill && [env[@"PHONE_PHYSICAL_SLOTS"] intValue]>64)env[@"PHONE_PHYSICAL_SLOTS"]=@"64";
+    // Keep the warmed expert banks between requests instead of seeding them again for each prompt.
+    if (_wideQ8Prefill)env[@"PHONE_RETAIN_WEIGHTS"]=@"1";
     if (_bf16Prefill && ram >= 9000000000ULL) {
         env[@"PHONE_RETAIN_WEIGHTS"]=@"1";
         env[@"PHONE_BF16_HC_PROJECT"]=@"1";
@@ -498,7 +512,13 @@ struct Sequence {
         env[@"PHONE_WIDE_SIMD_FORECAST"]=@"1";
         env[@"PHONE_WIDE_VISIBLE_QSA"]=@"1";
         env[@"PHONE_WIDE_FP32_INPUT"]=@"1";
-        if (_wideQ8Prefill)env[@"PHONE_WIDE_EXPERT_F16"]=@"1";
+        if (_wideQ8Prefill){
+            env[@"PHONE_WIDE_EXPERT_F16"]=@"1";
+            // Half inputs for the dense projections (not the hyper-connection streams) and dense
+            // attention put wide batches on the tensor-core kernels.
+            env[@"PHONE_WIDE_DENSE_F16"]=@"1";
+            env[@"PHONE_WIDE_DENSE_ATTN"]=@"1";
+        }
         if (_bf16Prefill)env[@"PHONE_BF16_HC_MIX"]=@"1";
         env[@"PHONE_OVERLAP_SEED"]=@"1";
         env[@"PHONE_TRIM_PROMPT"]=@"1";
@@ -845,7 +865,7 @@ struct Sequence {
 #if TARGET_OS_IOS
     // The larger banks are for short, opt-in DFlash on the high-memory tier.
     // Keep the normal banks when the process is already close to its limit.
-    if (speculative && !_wideQ8Prefill && ids.size()+size_t(budget)<=512 &&
+    if (speculative && ids.size()+size_t(budget)<=512 &&
             [_hyperconnectionPrecision isEqualToString:@"q8"] &&
             physicalSlots && atoi(physicalSlots)==64 &&
             getenv("PHONE_RESIDENT64") && !getenv("PHONE_FLASH_RESIDENTS") &&
