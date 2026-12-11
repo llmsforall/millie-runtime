@@ -63,6 +63,18 @@ namespace fs = std::filesystem;
 using Tokens = std::vector<llama_token>;
 constexpr int limit = 1048576;
 constexpr size_t widePrefillMinTokens = 512;
+
+// Macs with 24 GB or more keep the profile's expert slots on long prompts and
+// prefill the streamed archive in wider batches. iPhones, iPads and smaller
+// Macs keep the bounded defaults.
+bool highMemoryMac() {
+#if TARGET_OS_IOS
+    return false;
+#else
+    static const bool value=NSProcessInfo.processInfo.physicalMemory>=(24ULL<<30);
+    return value;
+#endif
+}
 std::atomic_bool modelInUse{false};
 
 std::string digest(const void *data,size_t bytes) {
@@ -297,6 +309,9 @@ struct FlashRequestProfile {
                 {"PHONE_PHYSICAL_SLOTS",slotCount.c_str()},{"PHONE_INTERLEAVED_ARCHIVE_PREFILL","1"},
                 {"PHONE_RBA_TILE_ADMIT","1"},{"PHONE_WIDE_ARCHIVE_PREFILL","1"},{"PHONE_HISTORY_WINDOW","2048"}}){
             if(!metalIO && !strcmp(key,"PHONE_INTERLEAVED_ARCHIVE_PREFILL"))continue;
+            // Fewer slots cost a high-memory Mac about half its long-prompt
+            // prefill rate and two thirds of its decode rate.
+            if(highMemoryMac() && !strcmp(key,"PHONE_PHYSICAL_SLOTS"))continue;
             if (!strcmp(key,"PHONE_HISTORY_WINDOW") ? !compactArchive :
                     !strcmp(key,"PHONE_WIDE_ARCHIVE_PREFILL") ? !wideArchive : !active)continue;
             set(key,value);
@@ -938,8 +953,11 @@ struct Sequence {
     const bool compactArchive=wideQ8Prefill && liveRowsInPrefix>=0 && liveRowsInPrefix<2048;
     const int archivePrefillWidth=benchmarkArchiveWidth ? benchmarkArchiveWidth : relativeArchive ?
         (uncachedTokens<=192 ? 192 : uncachedTokens<512 ? 256 : uncachedTokens<1024 ? 512 : 1024) :
-        compactArchive ? (TARGET_OS_IOS?1024:512) : reused>=65536 ? 256 : 64;
-    const int minArchiveRows=relativeArchive ? std::max(64,archivePrefillWidth-63) : archivePrefillWidth;
+        compactArchive ? (TARGET_OS_IOS?1024:512) : highMemoryMac() ? 512 : reused>=65536 ? 256 : 64;
+    // A high-memory Mac still takes the wide path for a 64-row suffix and
+    // submits the rest of a larger one in batches of up to 512 rows.
+    const int minArchiveRows=relativeArchive ? std::max(64,archivePrefillWidth-63) :
+        highMemoryMac() && !compactArchive && !benchmarkArchiveWidth ? 64 : archivePrefillWidth;
     const bool wideArchive=wideQ8Prefill && !_compactExpertBanks && ids.size()>=8192+minArchiveRows &&
         ids.size()-std::max(reused,size_t(8192))>=minArchiveRows;
     const bool tunedArchive=benchmarkArchiveWidth && wideArchive && compactArchive;
