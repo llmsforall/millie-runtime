@@ -324,6 +324,14 @@ For repeatable sampled responses, the macOS chat endpoint accepts an unsigned
 `low` (default), `medium`, or `xhigh`. The Mac sweep used `xhigh`, a 512-token
 output limit, and seeds 42 and 48 for its two prompts.
 
+The macOS chat endpoint also accepts `temperature` (0 to 2, default 1), `top_k`
+(an integer, 0 disables it, default 20), `top_p` (0 to 1, default 0.95), `min_p`
+(0 to 1, default 0) and `presence_penalty` (-2 to 2, default 0). An absent or null
+field keeps its default, and a request without any of them uses the release sampler
+unchanged. `temperature` 0 selects the most likely token. The penalty applies to the
+last 64 tokens generated in the reply, reasoning included. A value outside its range
+returns HTTP 400.
+
 The installed Mac programs load their libraries from the sibling `lib/` directory.
 
 Use `millie-run-streaming` for the Apple disk attention path. The JSON

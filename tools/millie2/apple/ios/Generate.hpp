@@ -184,7 +184,19 @@ inline nm::J generate(const std::filesystem::path &modelPath,
         installChunkGDNPrefill(model, assets.string());
     }
 #endif
-    ReleaseSampler sampler(policy, request.value("seed", uint32_t(42)));
+    // A request without sampling fields keeps the release sampler unchanged.
+    std::optional<RequestSampling> sampling;
+    for (const char *name : {"temperature", "top_k", "top_p", "min_p", "presence_penalty"}) {
+        if (request.contains(name)) sampling.emplace();
+    }
+    if (sampling) {
+        sampling->temperature = request.value("temperature", sampling->temperature);
+        sampling->topK = request.value("top_k", sampling->topK);
+        sampling->topP = request.value("top_p", sampling->topP);
+        sampling->minP = request.value("min_p", sampling->minP);
+        sampling->presencePenalty = request.value("presence_penalty", sampling->presencePenalty);
+    }
+    ReleaseSampler sampler(policy, request.value("seed", uint32_t(42)), sampling);
     struct ScratchDirectory {
         std::filesystem::path path;
         ~ScratchDirectory() {
