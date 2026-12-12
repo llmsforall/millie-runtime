@@ -38,6 +38,9 @@ extern "C" int millie_flash_open_prefix(llama_context *,const char *,const llama
 extern "C" bool millie_flash_save_prefix(llama_context *,const llama_token *,int);
 extern "C" int millie_flash_prefix_live_rows(const char *,size_t);
 extern "C" void phone_history_reset();
+extern "C" void phone_release_prompt_workspace(llama_context *);
+extern "C" uint64_t phone_release_prefill_layer_archive();
+extern "C" void phone_finish_seed_copies();
 extern "C" bool phone_history_enable_buffered_reads();
 extern "C" bool phone_history_set_buffered_reads(bool);
 extern "C" void phone_verify_file_mode(int);
@@ -953,12 +956,20 @@ struct Sequence {
     const int liveRowsInPrefix=(reused>=65536 || (benchmarkArchiveWidth && reused>=8192))
         ? millie_flash_prefix_live_rows(source.c_str(),reused) : -1;
     const bool compactArchive=wideQ8Prefill && liveRowsInPrefix>=0 && liveRowsInPrefix<2048;
-    const int archivePrefillWidth=benchmarkArchiveWidth ? benchmarkArchiveWidth : relativeArchive ?
+    // The complete-layer layout pays for one sequential archive load per
+    // window. Keep it on the long iPhone profile and preserve forced checkpoint boundaries.
+    const bool intermediateCheckpoint=generate && !noCapture &&
+        (systemTokens.size()>reused ||
+         ([request[@"cacheTurn"] boolValue] && chat.length && turnEnd>reused && turnEnd<ids.size()));
+    const bool layerArchive=tunedLongDecode && relativeArchive && !benchmarkArchiveWidth && wideQ8Prefill &&
+        compactArchive && !_compactExpertBanks && getenv("PHONE_HISTORY_ROW_LIST") &&
+        uncachedTokens>=2048 && !intermediateCheckpoint && !verifying;
+    const int archivePrefillWidth=layerArchive ? 4096 : benchmarkArchiveWidth ? benchmarkArchiveWidth : relativeArchive ?
         (uncachedTokens<=192 ? 192 : uncachedTokens<512 ? 256 : uncachedTokens<1024 ? 512 : 1024) :
         compactArchive ? (TARGET_OS_IOS?1024:512) : highMemoryMac() ? 512 : reused>=65536 ? 256 : 64;
     // A high-memory Mac still takes the wide path for a 64-row suffix and
     // submits the rest of a larger one in batches of up to 512 rows.
-    const int minArchiveRows=relativeArchive ? std::max(64,archivePrefillWidth-63) :
+    const int minArchiveRows=layerArchive ? 2048 : relativeArchive ? std::max(64,archivePrefillWidth-63) :
         highMemoryMac() && !compactArchive && !benchmarkArchiveWidth ? 64 : archivePrefillWidth;
     const bool wideArchive=wideQ8Prefill && !_compactExpertBanks && ids.size()>=8192+minArchiveRows &&
         ids.size()-std::max(reused,size_t(8192))>=minArchiveRows;
@@ -1043,7 +1054,13 @@ struct Sequence {
     }
     if (_automaticShortBankReuse && !retainShortBanks)millie_flash_drop_retained_expert_banks();
 #endif
-    if(!profile.previous.empty())ggml_metal_env_reset();
+    std::optional<FlashRequestProfile> prefillWithoutBanks;
+    if(layerArchive){
+        prefillWithoutBanks.emplace(false,false,false);
+        prefillWithoutBanks->clear("PHONE_GPU_BANK");
+        prefillWithoutBanks->clear("PHONE_MILLIE_ADMISSION");
+    }
+    if(!profile.previous.empty() || prefillWithoutBanks)ggml_metal_env_reset();
     const auto contextStart=Clock::now();
     Sequence sequence;
     millie_flash_reset_router();
@@ -1116,8 +1133,13 @@ struct Sequence {
         throw;
     }
     if(size_t(pos)!=reused)throw InvalidSavedPrefix("Inconsistent Flash prefix");
+    std::optional<FlashRequestProfile> layerArchiveProfile;
+    if(layerArchive){
+        layerArchiveProfile.emplace(false,false,false);
+        layerArchiveProfile->set("PHONE_PREFILL_LAYER_ARCHIVE","1");
+    }
     std::optional<FlashRequestProfile> bufferedArchivePrefill;
-    if(tunedLongDecode && wideArchive && getenv("PHONE_HISTORY_METAL_IO") &&
+    if(!layerArchive && tunedLongDecode && wideArchive && getenv("PHONE_HISTORY_METAL_IO") &&
        getenv("PHONE_HISTORY_UNCACHED_RECORDS") && getenv("PHONE_RBA_COALESCED_READS")){
         if(phone_history_enable_buffered_reads()){
             bufferedArchivePrefill.emplace(false,false,false);
@@ -1131,7 +1153,7 @@ struct Sequence {
     const auto seedStart=Clock::now();
     std::vector<uint8_t> seeds(39*seedCount);
     // A restored prefix supplies expert IDs. The new sequence still needs their weights.
-    phone_flash_prompt_seeds(seeds.data(),seedCount);
+    if(!layerArchive)phone_flash_prompt_seeds(seeds.data(),seedCount);
     struct PLEPrefetch {
         bool active=false;
         void finish() { if(active){millie_flash_cancel_ple();active=false;} }
@@ -1143,7 +1165,7 @@ struct Sequence {
         millie_flash_prefetch_ple(_model,ids.data(),liveEnd,pos);
         millie_flash_wait_ple(std::min(liveBatchLimit,liveEnd-pos));
     }
-    phone_begin_seeded_prompt(_model,seeds.data(),seeds.size(),true);
+    if(!layerArchive)phone_begin_seeded_prompt(_model,seeds.data(),seeds.size(),true);
     const auto forwardStart=Clock::now();
     // Save stable boundaries during this forward pass. Cloned snapshots keep
     // their own archive extents when a later turn advances the working copy.
@@ -1160,6 +1182,8 @@ struct Sequence {
     }
     const bool retainInputBlock=generate && !noCapture && chat.length && ![request[@"cacheTurn"] boolValue];
     std::unique_ptr<WorkingDirectory> inputBlock;
+    uint64_t archiveLayerLoads=0;
+    size_t archiveWindows=0;
     while(pos<int(ids.size()) && ![self stopRequested]){
         // Bound the archived query union and leave room for the four live tail rows.
         const bool wideBatch=wideArchive && int(ids.size())-pos>=minArchiveRows;
@@ -1167,13 +1191,21 @@ struct Sequence {
         const int archiveCount=relativeArchive && wideBatch && pos%4==0 ? archiveWidth : archiveWidth-pos%archiveWidth;
         const int count=widePrefill && pos<8192?std::min(liveBatchLimit,8192-pos):archiveCount;
         int end=std::min(pos+count,int(ids.size()));
+        if(layerArchive){
+            const int left=int(ids.size())-pos;
+            // Split the last two windows evenly when a full-width window
+            // would leave fewer than 2,048 tokens to share the final layer load.
+            if(left>archivePrefillWidth && left<archivePrefillWidth+minArchiveRows)
+                end=pos+(left/2)/4*4;
+        }
         auto next=captures.upper_bound(pos);
         if(next!=captures.end())end=std::min(end,next->first);
         if(end-pos>4 && end-pos<=8)end=pos+4;
         // A short suffix can otherwise need four rows of winners in the smaller bank.
         if (_compactExpertBanks && end-pos<=8) end=pos+1;
-        sequence.step(ids.data()+pos,pos,end-pos,generate && !prefillOnly && end==int(ids.size()));
-        const bool archivedBoundary=end>=8192 && end%archiveWidth==0;
+        const bool requestLogits=generate && !prefillOnly && end==int(ids.size());
+        sequence.step(ids.data()+pos,pos,end-pos,requestLogits);
+        const bool archivedBoundary=end>=8192 && (layerArchive || end%archiveWidth==0);
         const bool completeBlock=turnEnd>=8192 ? archivedBoundary : (end-pos==count && count>8);
         pos=end;
         // Cache the last complete input batch. The next turn can resume at the
@@ -1205,6 +1237,15 @@ struct Sequence {
                 snapshot.publish(path,prefix);
             }
         }
+        if(layerArchive){
+            // Draft injection can still read the target's captured rows.
+            if(sequence.draft)llama_synchronize(draft.ctx);
+            llama_synchronize(sequence.ctx);
+            if(requestLogits)(void)llama_get_logits_ith(sequence.ctx,-1);
+            phone_release_prompt_workspace(sequence.ctx);
+            archiveLayerLoads+=phone_release_prefill_layer_archive();
+            ++archiveWindows;
+        }
     }
     llama_synchronize(sequence.ctx);
     plePrefetch.finish();
@@ -1212,12 +1253,22 @@ struct Sequence {
         if(!phone_history_set_buffered_reads(false))throw std::runtime_error("Could not restore uncached archive reads");
         bufferedArchivePrefill.reset();
     }
-    if(_cancelled)return @{@"completed":@NO,@"estimatedTokens":@0};
+    if([self stopRequested])return @{@"completed":@NO,@"estimatedTokens":@0};
+    if(layerArchive){
+        layerArchiveProfile.reset();
+        prefillWithoutBanks.reset();
+        if(generate && !prefillOnly){
+            phone_flash_prompt_seeds(seeds.data(),seedCount);
+            phone_begin_seeded_prompt(_model,seeds.data(),seeds.size(),true);
+            phone_finish_seed_copies();
+        }
+    }
     const auto prefillDone=Clock::now();
     NSDictionary *prefillPhases=@{
         @"requestSetup":@(since(start,contextStart)), @"targetContext":@(since(contextStart,draftStart)),
         @"draftContext":@(since(draftStart,prefixStart)), @"openPrefix":@(since(prefixStart,seedStart)),
-        @"startExpertSeeding":@(since(seedStart,forwardStart)), @"promptForward":@(since(forwardStart,prefillDone))
+        @"startExpertSeeding":@(since(seedStart,forwardStart)), @"promptForward":@(since(forwardStart,prefillDone)),
+        @"archiveWindows":@(archiveWindows), @"archiveLayerLoads":@(archiveLayerLoads)
     };
     NSString *resolvedPrefill=widePrefill ? @"wide" : @"narrow";
     const uint64_t prefillRead=phone_pread_bytes()-readStart;

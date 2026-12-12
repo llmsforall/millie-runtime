@@ -1218,6 +1218,122 @@ static void load_restored_rba_records(layer &l,const int *active,int budget,bool
         phase_source_bytes[1]+=missing.size()*bytes;read_calls+=stats.first;read_bytes+=stats.second;
     }
 }
+struct prefill_layer_archive {
+    ggml_context *ctx=nullptr;
+    ggml_backend_buffer_t buffer=nullptr;
+    ggml_tensor *tensor=nullptr;
+
+    void release(){
+        if(buffer)ggml_backend_buffer_free(buffer);
+        if(ctx)ggml_free(ctx);
+        *this={};
+    }
+};
+static prefill_layer_archive prefill_archive;
+static uint64_t prefill_archive_loads=0;
+
+static ggml_tensor *prefill_archive_bank(int features,int rows){
+    if(prefill_archive.tensor){
+        GGML_ASSERT(prefill_archive.tensor->ne[0]==features && prefill_archive.tensor->ne[1]>=rows+4);
+        return prefill_archive.tensor;
+    }
+    auto *gpu=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    prefill_archive.ctx=ggml_init({4*ggml_tensor_overhead(),nullptr,true});
+    prefill_archive.tensor=ggml_new_tensor_2d(prefill_archive.ctx,GGML_TYPE_Q8_0,features,rows+4);
+    prefill_archive.buffer=ggml_backend_alloc_ctx_tensors_from_buft(prefill_archive.ctx,ggml_backend_dev_buffer_type(gpu));
+    if(!prefill_archive.buffer || !host_readable(prefill_archive.tensor)){
+        prefill_archive.release();
+        throw std::runtime_error("Cannot allocate the packed prefill archive");
+    }
+    return prefill_archive.tensor;
+}
+
+static void prepare_prefill_layer_archive(ggml_tensor *dst,int ith,int nth,void *userdata){
+    GGML_ASSERT(ith==0 && nth==1);
+    const auto &l=*static_cast<layer *>(userdata);
+    const auto *top=dst->src[0],*k=dst->src[1],*v=dst->src[2],*members=dst->src[3],*tail=dst->src[4],*visible=dst->src[5];
+    const int queries=top->ne[1],budget=top->ne[0],chunk=dst->op_params[8],stride=dst->op_params[10];
+    const int mask_rows=dst->op_params[7],nk=k->ne[2];
+    const size_t row_bytes=l.row_bytes,record_bytes=8*row_bytes;
+    auto *bank=static_cast<uint8_t *>(prefill_archive.tensor->data);
+    GGML_ASSERT(chunk>0 && stride>=4*budget+tail->ne[0] && record_bytes*size_t(pools)<=l.kv_bytes);
+    const auto start=ggml_time_us();
+    const auto tops=[&](size_t t){return reinterpret_cast<const int *>(static_cast<const char *>(top->data)+t*top->nb[1]);};
+    // Keep the disk order in the final Metal buffer. A layer uses the same
+    // packed K/V until all of its query tiles have finished.
+    constexpr size_t read_chunk=8*1024*1024;
+    const size_t bytes=size_t(pools)*record_bytes;
+    for(size_t offset=0;offset<bytes;offset+=read_chunk){
+        transfer(l.fd,bank+offset,std::min(read_chunk,bytes-offset),off_t(offset),false);
+        ++read_calls;
+    }
+    ++prefill_archive_loads;
+    read_bytes+=bytes;
+    phase_source_bytes[0]+=bytes;
+    const auto *map=static_cast<const int *>(members->data);
+    const int member_rows=4*members->ne[1];
+    std::vector<int> local_cells(map,map+member_rows);
+    std::vector<int> rank(nk,-1);
+    for(int i=0;i<member_rows;++i)if(map[i]>=0 && map[i]<nk)rank[map[i]]=i;
+    auto tails=[&](size_t t){return reinterpret_cast<const int *>(static_cast<const char *>(tail->data)+t*tail->nb[1]);};
+    for(int t=0;t<queries;++t)for(int j=int(tail->ne[0])-1;j>=0;--j){
+        const int cell=tails(t)[j];
+        if(cell>=0 && cell<nk && rank[cell]<0){
+            rank[cell]=local_cells.size();
+            local_cells.push_back(cell);
+        }
+    }
+    auto local_row=[&](int rank){return 8*(pools+rank/4)+rank%4;};
+    GGML_ASSERT(local_cells.empty() || local_row(local_cells.size()-1)+4<prefill_archive.tensor->ne[1]);
+    for(size_t i=0;i<local_cells.size();++i){
+        const int cell=local_cells[i],row=local_row(i);
+        auto *key=bank+row*row_bytes;
+        auto *value=key+4*row_bytes;
+        if(cell>=0 && cell<nk){
+            memcpy(key,static_cast<const char *>(k->data)+cell*k->nb[2],row_bytes);
+            memcpy(value,static_cast<const char *>(v->data)+cell*v->nb[2],row_bytes);
+        }else{
+            memset(key,0,row_bytes);
+            memset(value,0,row_bytes);
+        }
+    }
+    auto *side=static_cast<ggml_fp16_t *>(dst->data);
+    auto prepare_tile=[&](size_t tile){
+        const int first=tile*chunk,nt=std::min(chunk,queries-first);
+        auto *mask=side+size_t(first)*(mask_rows+2*stride);
+        auto *indices=reinterpret_cast<int *>(mask+nt*mask_rows);
+        std::fill_n(indices,nt*stride,-1);
+        for(int t=0;t<nt;++t){
+            const auto *seen=reinterpret_cast<const ggml_fp16_t *>(static_cast<const char *>(visible->data)+(first+t)*visible->nb[1]);
+            auto *rows=indices+t*stride;
+            int count=0;
+            for(int j=0;j<budget;++j){
+                const int id=tops(first+t)[j];
+                GGML_ASSERT(id>=0);
+                if(id<pools){
+                    const int file_id=archive_address(id);
+                    for(int a=0;a<4;++a)rows[count++]=8*file_id+a;
+                }else if(id-pools<members->ne[1] && seen[id-pools]==0){
+                    for(int a=0;a<4;++a)rows[count++]=local_row(4*(id-pools)+a);
+                }
+            }
+            for(int j=0;j<tail->ne[0];++j){
+                const int cell=tails(first+t)[j];
+                if(cell>=0 && cell<nk)rows[count++]=local_row(rank[cell]);
+            }
+            GGML_ASSERT(count<=stride);
+            if(!std::is_sorted(rows,rows+count))std::sort(rows,rows+count);
+            std::fill(std::unique(rows,rows+count),rows+count,-1);
+        }
+    };
+    dispatch_apply_f((queries+chunk-1)/chunk,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&prepare_tile,
+        [](void *fn,size_t i){(*static_cast<decltype(prepare_tile)*>(fn))(i);});
+    const auto elapsed=ggml_time_us()-start;
+    gather_us+=elapsed;
+    phase_gather_us[0]+=elapsed;
+    ++phase_calls[0];
+}
+
 static void gather_union(ggml_tensor *dst,layer &l){
     const int stable=dst->op_params[13];
     const bool interleaved=dst->op_params[14]!=0;
@@ -1785,7 +1901,14 @@ static void gather(ggml_tensor *dst,int ith,int nth,void *userdata){
 }
 }
 #include "qwen4-history-session.inc"
+extern "C" uint64_t phone_release_prefill_layer_archive(){
+    flash_history::prefill_archive.release();
+    const uint64_t loads=flash_history::prefill_archive_loads;
+    flash_history::prefill_archive_loads=0;
+    return loads;
+}
 extern "C" void phone_history_reset(){
+    phone_release_prefill_layer_archive();
     using namespace flash_history;
     for(auto &l:layers){
         if(l.rba && l.rba->fetch.valid())l.rba->fetch.get();

@@ -1844,6 +1844,29 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+#ifdef __APPLE__
+void llama_context::phone_release_prompt_workspace() {
+    if (!phone_trim_after_prompt) return;
+    synchronize();
+    extern void phone_trim_prefill_reads();
+    phone_trim_prefill_reads();
+    size_t allocated=0;
+    for(auto *backend:backend_ptrs)allocated+=ggml_backend_sched_get_buffer_size(sched.get(),backend);
+    const auto params=sched_params_cur;
+    ggml_backend_sched_reset(sched.get());
+    gf_res_prev_active=nullptr;
+    for(auto &cached:gf_res_prev)cached->reset();
+    gf_res_reserve->reset();
+    sched.reset();
+    sched_new(params);
+    phone_trim_after_prompt=false;
+    printf("released_prompt_workspace=%zu\n",allocated);
+}
+extern "C" void phone_release_prompt_workspace(llama_context *ctx) {
+    ctx->phone_release_prompt_workspace();
+}
+#endif
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -1881,21 +1904,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (getenv("PHONE_TRIM_PROMPT")) {
         if (ubatch.n_tokens>8) {
             phone_trim_after_prompt=true;
-        } else if (phone_trim_after_prompt) {
-            synchronize();
-            extern void phone_trim_prefill_reads();
-            phone_trim_prefill_reads();
-            size_t allocated=0;
-            for(auto *backend:backend_ptrs)allocated+=ggml_backend_sched_get_buffer_size(sched.get(),backend);
-            const auto params=sched_params_cur;
-            ggml_backend_sched_reset(sched.get());
-            gf_res_prev_active=nullptr;
-            for(auto &cached:gf_res_prev)cached->reset();
-            gf_res_reserve->reset();
-            sched.reset();
-            sched_new(params);
-            phone_trim_after_prompt=false;
-            printf("released_prompt_workspace=%zu\n",allocated);
+        } else {
+            phone_release_prompt_workspace();
         }
     }
 #endif
