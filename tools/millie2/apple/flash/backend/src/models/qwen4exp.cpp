@@ -2328,19 +2328,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             archive.gpu_kv && archive.gpu_kv->type==GGML_TYPE_I8 &&
             (archive.metal_prefix_pools>=flash_history::pools || partial_gpu_copy) &&
             !archive.sets && !getenv("PHONE_GROUP_ARCHIVE_PREFILL");
-        const bool prefill_bank=getenv("PHONE_STABLE_ARCHIVE_PREFILL")!=nullptr;
-        const bool stable=!sliced && getenv("PHONE_STABLE_ARCHIVE_BANK") && listed && (!gpu_unpack || archive.metal_prefix_pools) &&
-                          (q->ne[2]==1 || (prefill_bank && q->ne[2]==4)) &&
+        const bool grouped_verification=pools->batch_rba && q->ne[2]>=2 && q->ne[2]<=4 &&
+            getenv("PHONE_BATCH_RBA_GROUPED_KV");
+        const bool prefill_bank=grouped_verification || getenv("PHONE_STABLE_ARCHIVE_PREFILL");
+        const bool stable=!sliced && (grouped_verification || getenv("PHONE_STABLE_ARCHIVE_BANK")) &&
+                          listed && (!gpu_unpack || archive.metal_prefix_pools) &&
+                          (grouped_verification || q->ne[2]==1 || (prefill_bank && q->ne[2]==4)) &&
                           sel->ne[0]==512 && k->ne[0]==256 && v->ne[0]==256 && k->type==v->type &&
                           (k->type==GGML_TYPE_F16 || k->type==GGML_TYPE_Q8_0);
         if(stable){
+            // Adaptive verification keeps the same slots as its width changes.
             cells=prefill_bank?8448:2304;
             if(!prefill_bank && getenv("PHONE_STABLE_ARCHIVE_RECORDS"))
                 cells=4*atoi(getenv("PHONE_STABLE_ARCHIVE_RECORDS"));
             absolute=false;
         }
         const bool interleaved_bank=stable && prefill_bank && k->type==GGML_TYPE_Q8_0 &&
-            getenv("PHONE_INTERLEAVED_ARCHIVE_BANK");
+            (grouped_verification || getenv("PHONE_INTERLEAVED_ARCHIVE_BANK"));
         const bool prefer_interleaved=interleaved_bank || getenv("PHONE_HISTORY_INTERLEAVED") ||
             (q->ne[2]>1 && getenv("PHONE_INTERLEAVED_ARCHIVE_PREFILL") && k->type==GGML_TYPE_Q8_0);
         const bool interleaved=prefer_interleaved && listed && !absolute && (!stable || interleaved_bank) && !gpu_unpack && !gpu_copy &&

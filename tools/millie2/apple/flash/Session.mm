@@ -38,6 +38,7 @@ extern "C" int millie_flash_open_prefix(llama_context *,const char *,const llama
 extern "C" bool millie_flash_save_prefix(llama_context *,const llama_token *,int);
 extern "C" int millie_flash_prefix_live_rows(const char *,size_t);
 extern "C" void phone_history_reset();
+extern "C" bool phone_history_enable_buffered_reads();
 extern "C" void phone_verify_file_mode(int);
 extern "C" void phone_history_advance(llama_context *,int);
 extern "C" void phone_flash_verify_begin(int);
@@ -1262,6 +1263,30 @@ struct Sequence {
     if([request[@"benchTiledRBA"] boolValue])decodeProfile.set("PHONE_RBA_TILE_ADMIT","1");
 #endif
     if(tunedLongDecode)decodeProfile.set("PHONE_RBA_TILE_ADMIT","1");
+    const bool prefetchExperts=tunedLongDecode && !speculative && !verifying && physicalSlots &&
+        atoi(physicalSlots)==56 && !getenv("PHONE_FLASH_ACTIVE_RANK");
+    if(prefetchExperts){
+        // Keep the full logical expert set and bias slot eviction toward recent forecasts.
+        decodeProfile.set("PHONE_FLASH_ACTIVE_RANK","16");
+        if(!getenv("PHONE_FLASH_RETAIN"))decodeProfile.set("PHONE_FLASH_RETAIN","3");
+        if(!getenv("PHONE_NATIVE_SELECTOR_ROUND"))decodeProfile.set("PHONE_NATIVE_SELECTOR_ROUND","1");
+    }
+
+    const bool groupedVerification=tunedLongDecode && batchRba &&
+        !getenv("PHONE_HISTORY_SELECTED_CACHE");
+    if((prefetchExperts || groupedVerification) && getenv("PHONE_RBA_COALESCED_READS") &&
+        getenv("PHONE_HISTORY_UNCACHED_RECORDS")){
+        if(phone_history_enable_buffered_reads()){
+            if(!getenv("PHONE_RBA_READ_WORKERS"))decodeProfile.set("PHONE_RBA_READ_WORKERS","8");
+            if(groupedVerification)decodeProfile.set("PHONE_BATCH_RBA_GROUPED_KV","1");
+            if(prefetchExperts && !getenv("PHONE_STABLE_ARCHIVE_BANK") && !getenv("PHONE_HISTORY_SELECTED_CACHE")){
+                decodeProfile.set("PHONE_STABLE_ARCHIVE_BANK","1");
+                if(!getenv("PHONE_STABLE_ARCHIVE_RECORDS"))decodeProfile.set("PHONE_STABLE_ARCHIVE_RECORDS","1024");
+                if(getenv("PHONE_RBA_DEVICE_RERANK") && !getenv("PHONE_RBA_DIRECT_VIEW"))
+                    decodeProfile.set("PHONE_RBA_PRIORITY_READS","1");
+            }
+        }else NSLog(@"Could not enable buffered Flash archive reads");
+    }
     if(batchRba) {
         decodeProfile.set("PHONE_BATCH_RBA","1");
         decodeProfile.set("MILLIE_MTP_BATCH_RBA_GPU_MOMENTS","1");
