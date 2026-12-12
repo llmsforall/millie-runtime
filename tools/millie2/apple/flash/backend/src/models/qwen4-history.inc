@@ -1512,7 +1512,8 @@ static void gather_union(ggml_tensor *dst,layer &l){
         l.rba->used+=io.size()+bank_hits;
         return;
     }
-    if((nt==1 || grouped_verification || getenv("PHONE_GROUP_ARCHIVE_PREFILL")) &&
+    const bool buffered_prefill=nt>1 && getenv("PHONE_BUFFERED_ARCHIVE_PREFILL");
+    if((nt==1 || grouped_verification || buffered_prefill || getenv("PHONE_GROUP_ARCHIVE_PREFILL")) &&
        getenv("PHONE_RBA_COALESCED_READS") &&
        getenv("PHONE_HISTORY_UNCACHED_RECORDS") && !io.empty()){
         GGML_ASSERT(!l.disk_record_bytes && !l.sets && !gpu_flags);
@@ -1537,7 +1538,7 @@ static void gather_union(ggml_tensor *dst,layer &l){
                     const auto &r=io[i];
                     fill_rows(r,src);
                     if(r.saved>=0)memcpy(l.selected_records.data()+r.saved*record,src,record);
-                },nullptr,grouped_verification);
+                },nullptr,grouped_verification || buffered_prefill);
         hits+=retained;selected_reuses+=retained;
         phase_records_reused[nt==1]+=retained;phase_source_bytes[nt==1]+=missing*record;
         read_calls+=stats.first;read_bytes+=stats.second;
@@ -1819,12 +1820,14 @@ extern "C" void phone_history_commit_rba_batch(int used){
     }
 }
 extern "C" void phone_history_advance(llama_context *ctx,int end){flash_history::advance(ctx,end);}
-extern "C" bool phone_history_enable_buffered_reads(){
+extern "C" bool phone_history_set_buffered_reads(bool buffered){
+    bool configured=true;
     for(auto &layer:flash_history::layers){
-        if(layer.fd>=0 && fcntl(layer.fd,F_NOCACHE,0)!=0)return false;
+        if(layer.fd>=0 && fcntl(layer.fd,F_NOCACHE,buffered?0:1)!=0)configured=false;
     }
-    return true;
+    return configured;
 }
+extern "C" bool phone_history_enable_buffered_reads(){return phone_history_set_buffered_reads(true);}
 
 // Called after sampling has synchronized the logits for this interval.
 extern "C" void phone_history_span(uint64_t *fills,uint64_t *evictions,uint64_t *wait_us,uint64_t *bytes){

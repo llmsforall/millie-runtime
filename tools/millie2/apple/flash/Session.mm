@@ -39,6 +39,7 @@ extern "C" bool millie_flash_save_prefix(llama_context *,const llama_token *,int
 extern "C" int millie_flash_prefix_live_rows(const char *,size_t);
 extern "C" void phone_history_reset();
 extern "C" bool phone_history_enable_buffered_reads();
+extern "C" bool phone_history_set_buffered_reads(bool);
 extern "C" void phone_verify_file_mode(int);
 extern "C" void phone_history_advance(llama_context *,int);
 extern "C" void phone_flash_verify_begin(int);
@@ -1115,6 +1116,17 @@ struct Sequence {
         throw;
     }
     if(size_t(pos)!=reused)throw InvalidSavedPrefix("Inconsistent Flash prefix");
+    std::optional<FlashRequestProfile> bufferedArchivePrefill;
+    if(tunedLongDecode && wideArchive && getenv("PHONE_HISTORY_METAL_IO") &&
+       getenv("PHONE_HISTORY_UNCACHED_RECORDS") && getenv("PHONE_RBA_COALESCED_READS")){
+        if(phone_history_enable_buffered_reads()){
+            bufferedArchivePrefill.emplace(false,false,false);
+            bufferedArchivePrefill->set("PHONE_BUFFERED_ARCHIVE_PREFILL","1");
+            if(!getenv("PHONE_RBA_READ_WORKERS"))bufferedArchivePrefill->set("PHONE_RBA_READ_WORKERS","8");
+        }else if(!phone_history_set_buffered_reads(false)){
+            throw std::runtime_error("Could not restore uncached archive reads");
+        }
+    }
     const int seedCount=std::max(flash_preview::trained_seed_count,flash_preview::resident_count(64));
     const auto seedStart=Clock::now();
     std::vector<uint8_t> seeds(39*seedCount);
@@ -1196,6 +1208,10 @@ struct Sequence {
     }
     llama_synchronize(sequence.ctx);
     plePrefetch.finish();
+    if(bufferedArchivePrefill){
+        if(!phone_history_set_buffered_reads(false))throw std::runtime_error("Could not restore uncached archive reads");
+        bufferedArchivePrefill.reset();
+    }
     if(_cancelled)return @{@"completed":@NO,@"estimatedTokens":@0};
     const auto prefillDone=Clock::now();
     NSDictionary *prefillPhases=@{
