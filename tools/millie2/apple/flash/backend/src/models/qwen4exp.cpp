@@ -2328,19 +2328,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             archive.gpu_kv && archive.gpu_kv->type==GGML_TYPE_I8 &&
             (archive.metal_prefix_pools>=flash_history::pools || partial_gpu_copy) &&
             !archive.sets && !getenv("PHONE_GROUP_ARCHIVE_PREFILL");
-        const bool prefill_bank=getenv("PHONE_STABLE_ARCHIVE_PREFILL")!=nullptr;
-        const bool stable=!sliced && getenv("PHONE_STABLE_ARCHIVE_BANK") && listed && (!gpu_unpack || archive.metal_prefix_pools) &&
-                          (q->ne[2]==1 || (prefill_bank && q->ne[2]==4)) &&
+        const bool grouped_verification=pools->batch_rba && q->ne[2]>=2 && q->ne[2]<=4 &&
+            getenv("PHONE_BATCH_RBA_GROUPED_KV");
+        const bool prefill_bank=grouped_verification || getenv("PHONE_STABLE_ARCHIVE_PREFILL");
+        const bool stable=!sliced && (grouped_verification || getenv("PHONE_STABLE_ARCHIVE_BANK")) &&
+                          listed && (!gpu_unpack || archive.metal_prefix_pools) &&
+                          (grouped_verification || q->ne[2]==1 || (prefill_bank && q->ne[2]==4)) &&
                           sel->ne[0]==512 && k->ne[0]==256 && v->ne[0]==256 && k->type==v->type &&
                           (k->type==GGML_TYPE_F16 || k->type==GGML_TYPE_Q8_0);
         if(stable){
+            // Adaptive verification keeps the same slots as its width changes.
             cells=prefill_bank?8448:2304;
             if(!prefill_bank && getenv("PHONE_STABLE_ARCHIVE_RECORDS"))
                 cells=4*atoi(getenv("PHONE_STABLE_ARCHIVE_RECORDS"));
             absolute=false;
         }
         const bool interleaved_bank=stable && prefill_bank && k->type==GGML_TYPE_Q8_0 &&
-            getenv("PHONE_INTERLEAVED_ARCHIVE_BANK");
+            (grouped_verification || getenv("PHONE_INTERLEAVED_ARCHIVE_BANK"));
         const bool prefer_interleaved=interleaved_bank || getenv("PHONE_HISTORY_INTERLEAVED") ||
             (q->ne[2]>1 && getenv("PHONE_INTERLEAVED_ARCHIVE_PREFILL") && k->type==GGML_TYPE_Q8_0);
         const bool interleaved=prefer_interleaved && listed && !absolute && (!stable || interleaved_bank) && !gpu_unpack && !gpu_copy &&
@@ -2430,6 +2434,43 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const int queryChunk=flash_archive_prefill_chunk(q->ne[2],TARGET_OS_IOS?24:16);
         if (!queryChunk)return attendArchive(q,sel,pools->tail_idxs,pools->pool_mask,false);
         ggml_tensor *result=nullptr;
+        if(getenv("PHONE_PREFILL_LAYER_ARCHIVE")){
+            if(cparams.flash_attn && getenv("PHONE_HISTORY_ROW_LIST") && k->type==GGML_TYPE_Q8_0 &&
+               v->type==GGML_TYPE_Q8_0 && k->ne[0]==256 && sel->ne[0]<=512 &&
+               !archive.disk_record_bytes && (!archive.physical_pools || archive.physical_pools==flash_history::pools)){
+                constexpr int mask_rows=32;
+                const int budget=4*sel->ne[0]+pools->tail_idxs->ne[0];
+                const int list_stride=(budget+31)/32*32;
+                // Size against the context's live cache capacity so the bank can be
+                // reused by every layer even when their live pool extents differ.
+                const int rows=8*(flash_history::pools+int(pools->pool_idxs->ne[1])+(int(k->ne[2])+3)/4);
+                const int capacity=8*(flash_history::pools+2*int(k->ne[2])+4);
+                GGML_ASSERT(rows<=capacity);
+                auto *bank=flash_history::prefill_archive_bank(k->ne[0]*k->ne[1],capacity);
+                ggml_tensor *sources[]={sel,k,v,pools->pool_idxs,pools->tail_idxs,pools->pool_mask};
+                auto *side=ggml_custom_4d(ctx0,GGML_TYPE_F16,(mask_rows+2*list_stride)*q->ne[2],1,1,1,
+                    sources,6,flash_history::prepare_prefill_layer_archive,1,&archive);
+                side->op_params[7]=mask_rows;
+                side->op_params[8]=queryChunk;
+                side->op_params[10]=list_stride;
+                side->op_params[12]=3;
+                side->op_params[GGML_MAX_OP_PARAMS/4-1]=0x51414852;
+                const size_t stride=bank->nb[1];
+                auto kv=[&](size_t off){return ggml_view_4d(ctx0,bank,k->ne[0],k->ne[1],rows,1,k->nb[1],stride,rows*stride,off);};
+                auto *keys=kv(0);
+                auto *values=kv(4*stride);
+                for(int64_t start=0;start<q->ne[2];start+=queryChunk){
+                    const auto count=std::min<int64_t>(queryChunk,q->ne[2]-start);
+                    auto *queries=ggml_view_3d(ctx0,q,q->ne[0],q->ne[1],count,q->nb[1],q->nb[2],start*q->nb[2]);
+                    auto *mask=ggml_view_f16_plane(ctx0,side,mask_rows,count,2*start*(mask_rows+2*list_stride));
+                    auto *slice=build_attn_mha(queries,keys,values,mask,nullptr,nullptr,nullptr,nullptr,nullptr,budget,kq_scale,il);
+                    if(inp->self_v_rot[il])slice=llama_mul_mat_hadamard(ctx0,slice,inp->self_v_rot[il]);
+                    ggml_build_forward_expand(gf,slice);
+                    result=result?ggml_concat(ctx0,result,slice,1):slice;
+                }
+                return result;
+            }
+        }
         for (int64_t start=0;start<q->ne[2];start+=queryChunk) {
             const int64_t count=std::min<int64_t>(queryChunk,q->ne[2]-start);
             auto rows=[&](ggml_tensor *tensor){

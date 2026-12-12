@@ -63,6 +63,9 @@ struct llama_context {
     bool phone_did_grow=false;
 
     void synchronize();
+#ifdef __APPLE__
+    void phone_release_prompt_workspace();
+#endif
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;

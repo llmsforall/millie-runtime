@@ -754,12 +754,12 @@ kernel void phone_pack_live_selector(device const uchar *keys,device uchar *pack
     }
 }
 
-template<bool native_bfloat,bool four_queries,bool stage_keys=false,bool shuffle_keys=false,bool append_live=false>
+template<bool native_bfloat,bool four_queries,bool stage_keys=false,bool shuffle_keys=false,bool append_live=false,bool three_queries=false,bool full_single=false>
 kernel void phone_archive_score_q8_impl(device const float *q,device const uchar *keys,device const int *plan,
         device const uchar *live,device float *output,constant uint *cfg,
         uint2 group [[threadgroup_position_in_grid]],ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]){
-    const uint block=(group.x*cfg[7]+sg)*8,token=group.y*cfg[8];
+    const uint block=(group.x*cfg[7]+sg)*8,token=full_single?0:group.y*cfg[8];
     if(block>=cfg[1])return;
     if (append_live) {
         const uint column=block+lane;
@@ -771,7 +771,7 @@ kernel void phone_archive_score_q8_impl(device const float *q,device const uchar
         }
         if (block>=cfg[0])return;
     }
-    const bool candidates=cfg[4]!=0;
+    const bool candidates=!full_single && cfg[4]!=0;
     // Each SIMD group consumes eight consecutive 132-byte Q8 records.
     // Read those records in contiguous words before the matrix multiplies.
     threadgroup uint tile_words[stage_keys?8*264:1];
@@ -792,7 +792,7 @@ kernel void phone_archive_score_q8_impl(device const float *q,device const uchar
     for(uint j=0;j<2;++j){
         uint slot=block+c+j;
         uint id=slot<B?(candidates?uint(plan[slot+2]):slot):0;
-        archived[j]=id<cfg[0];
+        archived[j]=full_single || id<cfg[0];
         rows[j]=archived[j]?keys+id*132:keys;
         if(stage_keys){
             scales[j]=slot<B?float(*((const threadgroup half*)(tile+(c+j)*33+32))):0.f;
@@ -811,7 +811,8 @@ kernel void phone_archive_score_q8_impl(device const float *q,device const uchar
         char code=stage_keys?((const threadgroup char*)tile)[(c+j)*132+col]:as_type<char>(rows[j][col]);
         return restore_key(j,code);
     };
-const bool query_valid=r<4 || cfg[8]>=2;
+const bool query_valid=r<4 || (!full_single && cfg[8]>=2);
+const bool extra_query_valid=!three_queries || r<4;
 const uint qoffset=(token+r/4)*cfg[2]+(r%4)*cfg[3];
 simdgroup_float8x8 first(0.f),second(0.f),ma,mb;
 simdgroup_float8x8 first_extra(0.f),second_extra(0.f),ma_extra;
@@ -826,7 +827,7 @@ for(uint step=0;step<8;step++){
  }
  for(uint j=0;j<2;j++){
   ma.thread_elements()[j]=query_valid?q[qoffset+kk+c+j]:0.f;
-  if(four_queries)ma_extra.thread_elements()[j]=q[qoffset+2*cfg[2]+kk+c+j];
+  if(four_queries)ma_extra.thread_elements()[j]=extra_query_valid?q[qoffset+2*cfg[2]+kk+c+j]:0.f;
   if(shuffle_keys){
       const uint word=simd_shuffle(lower_word,ushort(4*(c+j)+((kk+r)/4)%4));
       const char code=as_type<char>(uchar(word>>(8*(r%4))));
@@ -837,7 +838,7 @@ for(uint step=0;step<8;step++){
  if(four_queries)simdgroup_multiply_accumulate(first_extra,ma_extra,mb,first_extra);
  for(uint j=0;j<2;j++){
   ma.thread_elements()[j]=query_valid?q[qoffset+64+kk+c+j]:0.f;
-  if(four_queries)ma_extra.thread_elements()[j]=q[qoffset+2*cfg[2]+64+kk+c+j];
+  if(four_queries)ma_extra.thread_elements()[j]=extra_query_valid?q[qoffset+2*cfg[2]+64+kk+c+j]:0.f;
   if(shuffle_keys){
       const uint word=simd_shuffle(upper_word,ushort(4*(c+j)+((kk+r)/4)%4));
       const char code=as_type<char>(uchar(word>>(8*(r%4))));
@@ -852,14 +853,16 @@ for(uint j=0;j<2;j++){
  uint base=(lane/8)*8+(lane%2);
  float a=simd_shuffle(v,base),b=simd_shuffle(v,base+2),cc=simd_shuffle(v,base+4),d=simd_shuffle(v,base+6);
  float total=((a+b)+cc)+d;
- if((r==0 || (cfg[8]>=2 && r==4)) && block+c+j<B){
+ if(full_single){
+     if(r==0 && block+c+j<B)output[block+c+j]=total/11.313708498984761f;
+ }else if((r==0 || (cfg[8]>=2 && r==4)) && block+c+j<B){
      const uint id=candidates?uint(plan[2+block+c+j]):block+c+j;
      output[(token+r/4)*cfg[1]+block+c+j]=id<cfg[0]?total/11.313708498984761f:((const device float*)live)[id-cfg[0]];
  }
  if(four_queries){
      const float x=max(first_extra.thread_elements()[j]+second_extra.thread_elements()[j],0.f);
      const float a2=simd_shuffle(x,base),b2=simd_shuffle(x,base+2),c2=simd_shuffle(x,base+4),d2=simd_shuffle(x,base+6);
-     if((r==0 || r==4) && block+c+j<B)output[(token+2+r/4)*cfg[1]+block+c+j]=(((a2+b2)+c2)+d2)/11.313708498984761f;
+     if(extra_query_valid && (r==0 || r==4) && block+c+j<B)output[(token+2+r/4)*cfg[1]+block+c+j]=(((a2+b2)+c2)+d2)/11.313708498984761f;
  }
 }
 }
@@ -868,11 +871,14 @@ template [[host_name("phone_archive_score_q8")]] kernel phone_archive_score_kern
 template [[host_name("phone_archive_score_q8_append")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,false,false,false,true>;
 template [[host_name("phone_archive_score_q8_append_four")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,true,false,false,true>;
 template [[host_name("phone_archive_score_q8_four")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,true>;
+template [[host_name("phone_archive_score_q8_three")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,true,false,false,false,true>;
 template [[host_name("phone_archive_score_q8_staged")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,false,true>;
 template [[host_name("phone_archive_score_q8_words")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<false,false,false,true>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("phone_archive_score_q8_bfloat")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<true,false>;
+template [[host_name("phone_archive_score_q8_bfloat_full_single")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<true,false,false,false,false,false,true>;
 template [[host_name("phone_archive_score_q8_bfloat_four")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<true,true>;
+template [[host_name("phone_archive_score_q8_bfloat_three")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<true,true,false,false,false,true>;
 template [[host_name("phone_archive_score_q8_bfloat_staged")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<true,false,true>;
 template [[host_name("phone_archive_score_q8_bfloat_words")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<true,false,false,true>;
 #endif
