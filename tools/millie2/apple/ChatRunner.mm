@@ -87,6 +87,21 @@ int main(int argc, char **argv) {
                             throw std::invalid_argument("seed must be an integer from 0 through 4294967295");
                         seed = value.get<uint32_t>();
                     }
+                    // Sampling fields are optional. Without them the release sampler runs unchanged (ReleaseSampling.hpp).
+                    nm::J sampling = nm::J::object();
+                    const auto sample = [&](const char *name, int low, int high, bool integer) {
+                        if (!body.contains(name) || body.at(name).is_null()) return;
+                        const auto &value = body.at(name);
+                        if (!(integer ? value.is_number_integer() : value.is_number()) || value < low || value > high)
+                            throw std::invalid_argument(std::string(name) + " must be " + (integer ? "an integer" : "a number") +
+                                " from " + std::to_string(low) + " to " + std::to_string(high));
+                        sampling[name] = integer ? nm::J(value.get<int>()) : nm::J(value.get<double>());
+                    };
+                    sample("temperature", 0, 2, false);
+                    sample("top_k", 0, 1048576, true);
+                    sample("top_p", 0, 1, false);
+                    sample("min_p", 0, 1, false);
+                    sample("presence_penalty", -2, 2, false);
                     const auto tools = body.value("tools", Json::array());
                     auto ids = tokenizer.encode(millie2::render(body, chatTemplate));
                     int maxTokens = millie2::completionBudget(body, 262144);
@@ -101,6 +116,7 @@ int main(int argc, char **argv) {
                     nm::J generation = {{"quant", quant}, {"prompt_ids", ids}, {"yarn_factor", yarn},
                         {"max_tokens", maxTokens}, {"seed", seed}, {"resident_experts", residents}, {"expert_bias", expertBias},
                         {"stream_attention", attention == "streamed"}};
+                    generation.update(sampling);
                     if (profile) generation["kv_profile"] = profile->json();
                     response.set_chunked_content_provider("text/event-stream",
                         [&, generation = std::move(generation), ids = std::move(ids), body = std::move(body), tools, thinking](size_t, httplib::DataSink &sink) { @autoreleasepool {
