@@ -34,8 +34,30 @@ curl -N http://127.0.0.1:28297/v1/chat/completions \
 ```
 
 The answer arrives as text fragments in `choices[0].delta.content`, followed by
-`data: [DONE]`. The endpoint requires `"stream": true`. For Ternary, start the
-server with the Ternary model directory and use `millie-2-ternary` in the request.
+`data: [DONE]`. Omit `"stream"` or set it to `false` for one JSON response.
+For Ternary, start the server with the Ternary model directory and use
+`millie-2-ternary` in the request. The `developer` role works as an
+instruction message.
+
+### Millie-Qwen4
+
+Download the eight GGUF shards and `flash-router.bin` from the
+[pinned Millie-Qwen4 revision](https://huggingface.co/llmsforall/Millie-Qwen4-35B-A3B-Q4/tree/c429d2c0cffa1bc47aa49f2d749cb12ca8ad6308)
+into one directory and keep the published filenames.
+
+```sh
+bin/millie-chat /path/to/Millie-Qwen4-35B-A3B-Q4
+```
+
+On Windows, run `py .\bin\millie-chat.py C:\models\Millie-Qwen4-35B-A3B-Q4`
+from the extracted Runtime directory.
+
+The first launch verifies the files against the same release manifest used
+on iOS. Use `llmsforall/Millie-Qwen4-35B-A3B-Q4` as the API model ID or read
+it from `GET /v1/models`. The macOS package includes the matching DFlash
+draft and vision projector. For image requests, send `image_url` parts in
+Chat Completions or `input_image` parts in Responses with a base64 image
+data URL. See the Flash configuration below for the shared engine.
 
 <a id="flash-preview"></a>
 
@@ -78,6 +100,10 @@ Start Millie 2 Flash Preview from a macOS runtime installation with
 bin/millie-chat /path/to/Millie-2-Flash-preview
 ```
 
+For images, keep `Millie-2-Flash-preview-vision-Q4_0.gguf` beside the
+model shards or pass `--mmproj /path/to/projector.gguf`. The server loads
+the projector on the first image request.
+
 The macOS runtime uses **Q8_0 hyperconnections** by default. Pass
 `--flash-hc bf16` to use the published BF16 hyperconnection weights, or
 `--flash-hc q8` to select Q8_0 explicitly. Both options use the same GGUF
@@ -102,9 +128,9 @@ to a compatible DFlash2 GGUF before loading Flash Preview.
 DF_MODEL=/path/to/dflash2-q8.gguf bin/millie-chat /path/to/Millie-2-Flash-preview
 ```
 
-DFlash defaults to four proposals per round. High-memory iOS devices use
-three proposals and batched archive verification when resuming a
-million-token prefix. Set `MILLIE_FLASH_DFLASH_DRAFT_TOKENS` to an integer
+DFlash defaults to four proposals per round. High-memory iPhones use
+raw decode by default when resuming a prefix of at least one million
+tokens. Set `MILLIE_FLASH_DFLASH_DRAFT_TOKENS` to an integer
 from 1 to 4 to change the proposal count. The target samples using the
 request settings. Positive thinking budgets use ordinary generation. A
 matching draft state can resume alongside the target prefix. A target-only
@@ -175,12 +201,21 @@ millie --local-provider vllm -c model=millie-2-q3 \
   -c vllm.served_model=millie-2-q3 -c model_context_window=32768
 ```
 
-Use `millie-2-ternary` in both model fields for Ternary. The default macOS
-server uses a context window of 262144. For a custom port or context length,
-use the values from your server. Millie CLI calls its connection to an
+Set both `model` and `vllm.served_model` to the ID reported by
+`GET /v1/models`. Use `millie-2-ternary` for Ternary,
+`millie-2-flash-preview` for Flash Preview, and
+`llmsforall/Millie-Qwen4-35B-A3B-Q4` for Millie-Qwen4. The
+`MILLIE_MODELS` setting selects the Runtime package's catalog, which
+includes these models. For a custom port or context length, use the
+values from your server. Millie CLI calls its connection to an
 already-running chat server `vllm`.
 
 ### Server options
+
+The desktop chat servers support streaming and non-streaming requests at
+`/v1/chat/completions` and `/v1/responses`. Both accept function tools and
+tool results. Responses stored on the server can be continued with
+`previous_response_id` during the same server session.
 
 For a browser client, pass its exact origin to the launcher, for example
 `--cors-origin http://localhost:3000`. Browser access is opt-in. Streaming
@@ -584,6 +619,8 @@ prefix and MTP enabled, the launcher limits the draft head to the first
 The target still uses the full vocabulary for verification and sampling.
 
 ## iPhone
+
+For an on-device chat example, see [the Millie iPhone example](apple/tutorial/README.md).
 
 The Xcode target requires an iPhoneOS MLX archive and its Metal library. The
 local test build used MLX commit `2f324cc3b200700b422db4811ae3ff8bd5bf48b4` with

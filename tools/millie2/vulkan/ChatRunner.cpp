@@ -1,7 +1,7 @@
+#include "../ChatProtocol.hpp"
 #include <random>
 #include "ChatGeneration.hpp"
 #include <atomic>
-#include "../ChatHTTP.hpp"
 #include "Tokenizer.hpp"
 #include "cpp-httplib/httplib.h"
 #include <iostream>
@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
         const auto vocab = millie2::readTokenBytes(tokenizerAssets);
         std::mutex inference;
         std::random_device random;
-        const auto requestPrefix = "chatcmpl-" + std::to_string(random()) + "-" + std::to_string(random()) + "-";
+        const auto requestPrefix = std::to_string(random()) + "-" + std::to_string(random()) + "-";
         std::atomic<uint64_t> requestNumber{0};
         httplib::Server server;
         millie2::chatMetadata(server, alias, manifest.at("model_sha256"), context, engine.configuration());
@@ -56,9 +56,11 @@ int main(int argc, char **argv) {
                 respond(response, {{"error", {{"message", error.what()}}}}, 400);
             }
         });
-        server.Post("/v1/chat/completions", [&](const httplib::Request &request, httplib::Response &response) {
+        auto responses=millie2::responseRoutes(server);
+        server.Post(R"(/v1/(chat/completions|responses))", [&](const httplib::Request &request, httplib::Response &response) {
             try {
-                auto body = Json::parse(request.body);
+                millie2::ChatProtocol protocol(request,responses);
+                auto body = std::move(protocol.body);
                 const bool thinking = millie2::prepareThinking(body);
                 const auto tools = body.value("tools", Json::array());
                 auto ids = tokenizer.encode(millie2::render(body, chatTemplate));
@@ -69,18 +71,16 @@ int main(int argc, char **argv) {
                     throw std::invalid_argument("Invalid prompt or output budget");
                 }
                 const auto seed = body.value("seed", policy.at("default_seed").get<uint32_t>());
-                response.set_chunked_content_provider("text/event-stream",
-                    [&, ids = std::move(ids), maxTokens, seed, tools, thinking](size_t, httplib::DataSink &sink) {
-                        const auto requestId = requestPrefix + std::to_string(++requestNumber);
-                        return millie2::streamReply(sink, requestId, alias, thinking, tools, maxTokens, vocab,
-                            [&](auto emit) {
-                                std::lock_guard lock(inference);
-                                auto result = engine.generate(ids, maxTokens, seed, [&] {
-                                    if (!sink.is_writable()) throw std::runtime_error("Client disconnected");
-                                }, emit);
-                                return millie2::ChatUsage{ids.size(), result.generated, result.cached};
-                            });
+                millie2::serveChatReply(request,response,std::move(protocol),requestPrefix+std::to_string(++requestNumber),
+                    alias,thinking,tools,maxTokens,[&,ids=std::move(ids),maxTokens,seed](const auto &emit,const auto &stop){
+                        std::lock_guard lock(inference);
+                        auto result=engine.generate(ids,maxTokens,seed,[&]{
+                            if(stop())throw std::runtime_error("Client disconnected");
+                        },[&](uint32_t token){emit(vocab.at(token));});
+                        return millie2::ChatUsage{ids.size(),result.generated,result.cached};
                     });
+            } catch (const millie2::PreviousResponseNotFound &error) {
+                respond(response, {{"error", {{"message", error.what()}}}}, 404);
             } catch (const std::exception &error) {
                 respond(response, {{"error", {{"message", error.what()}}}}, 400);
             }

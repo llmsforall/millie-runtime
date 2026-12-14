@@ -552,6 +552,12 @@ static void phone_create_banks(phone_router_state & state) {
             if (state.index < 64 && (strtoull(layers, nullptr, 16) & (UINT64_C(1) << state.index))) physical=capacity;
         }
 
+        if(const char *plan=getenv("PHONE_FLASH_BALANCED_DECODE_BANKS")){
+            GGML_ASSERT(strlen(plan)==80 && state.index<40 && capacity==64);
+            const char field[]={plan[2*state.index],plan[2*state.index+1],0};
+            physical=int(strtol(field,nullptr,16));
+            GGML_ASSERT(physical==48 || physical==56 || physical==64);
+        }
         if(const char *plan=getenv("PHONE_FLASH_SLOT_PLAN");plan && state.index>0){
             GGML_ASSERT(strlen(plan)==80 && state.index<40 && capacity==64);
             char field[]={plan[2*state.index],plan[2*state.index+1],0};
@@ -2422,10 +2428,11 @@ static void phone_nominate(phone_router_state & state,const float * predicted,in
 
         // An omitted physical prefetch is resolved from the actual router
         // scores before expert execution. Every eligible ID stays in the logical mask.
-        const char *limit=getenv("PHONE_FLASH_ACTIVE_RANK");
+        const int available=static_cast<int>(state.slot_owner.size());
+        const bool fullBank=available>=n && getenv("PHONE_FLASH_BALANCED_DECODE_BANKS");
+        const char *limit=fullBank?nullptr:getenv("PHONE_FLASH_ACTIVE_RANK");
         std::array<uint8_t,256> selected{};
         if(limit){
-            const int available=static_cast<int>(state.slot_owner.size());
             const int rank=std::min({atoi(limit),available,n});
             phone_mark_prefetch(state.nominated_at.data(),predicted,rank,selected.data());
             if(n>available){
@@ -3785,11 +3792,38 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
     return idxs->ne[0] == params.ubatch.n_tokens;
 }
 
+namespace {
+thread_local const llama_pos *flash_vision_positions=nullptr;
+thread_local size_t flash_vision_rows=0;
+thread_local int flash_vision_shift=0;
+}
+
+extern "C" void millie_flash_vision_positions(const llama_pos *positions,size_t rows,int shift) {
+    flash_vision_positions=positions;
+    flash_vision_rows=rows;
+    flash_vision_shift=shift;
+}
+
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
+        if(flash_vision_positions && n_pos_per_embd==4){
+            // Flash cache and PLE use physical row indices. Only rotary coordinates are compressed.
+            std::vector<llama_pos> adjusted(4*n_tokens);
+            for(int64_t i=0;i<n_tokens;++i){
+                const auto row=ubatch->pos[i];
+                const auto p=row-flash_vision_shift;
+                const std::array<llama_pos,4> subsequent={p,p,p,0};
+                const auto *coords=row>=0 && size_t(row)<flash_vision_rows ? flash_vision_positions+4*row : subsequent.data();
+                const bool swap=rope_section_order==LLAMA_ROPE_SECTION_ORDER_ZYXT &&
+                    (ubatch->is_mixed() ? ubatch->type[i]!=0 : has_embd);
+                for(int dim=0;dim<4;++dim)adjusted[dim*n_tokens+i]=coords[swap && (dim==0 || dim==3)?3-dim:dim];
+            }
+            ggml_backend_tensor_set(pos,adjusted.data(),0,adjusted.size()*sizeof(llama_pos));
+            return;
+        }
         if(const char *shift=getenv("PHONE_HISTORY_OFFSET")){
             GGML_ASSERT(!has_embd);
             std::vector<llama_pos> adjusted(ubatch->pos,ubatch->pos+n_tokens*n_pos_per_embd);

@@ -1,0 +1,13 @@
+Millie-Qwen4-35B-A3B-Q4
+
+The target model is derived from Qwen/Qwen4-35B-A3B and distributed
+under the Apache License, Version 2.0. LLMs For All post-trained the
+model and packaged it for Millie Runtime with quantized weights.
+Upstream: https://huggingface.co/Qwen/Qwen4-35B-A3B
+Model release: https://huggingface.co/llmsforall/Millie-Qwen4-35B-A3B-Q4
+
+The included radix-q8.gguf draft derives from RadixArk's
+Qwen4-35B-A3B-Dflash2 checkpoint, distributed under the Apache License,
+Version 2.0. The bundled file is a conversion to GGUF with Q8 quantization.
+Upstream: https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
+Source revision: cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7

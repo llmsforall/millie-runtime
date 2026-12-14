@@ -1,0 +1,66 @@
+{
+  "repo": "llmsforall/Millie-Qwen4-35B-A3B-Q4",
+  "revision": "c429d2c0cffa1bc47aa49f2d749cb12ca8ad6308",
+  "backend": "flash",
+  "bundled_draft": {
+    "name": "radix-q8.gguf",
+    "bytes": 431124160,
+    "sha256": "3504a213bde2aae59371c9dffdbea659d6cec28c67e4a0604eb12b3649e3727c",
+    "source_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+    "source_revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
+  },
+  "entry": "Millie-Qwen4-35B-A3B-Q4-00001-of-00008.gguf",
+  "files": [
+    {
+      "name": "Millie-Qwen4-35B-A3B-Q4-00001-of-00008.gguf",
+      "bytes": 13209504,
+      "sha256": "a1755b8aadb44e9fae408b5b79308707ee9ee8a7d56d9370fe9471640d9395d5"
+    },
+    {
+      "name": "Millie-Qwen4-35B-A3B-Q4-00002-of-00008.gguf",
+      "bytes": 6400143552,
+      "sha256": "f956d00e7f6de134d293aa27f9d923114a6dcfdec66309c9e7da8698494c8e4b"
+    },
+    {
+      "name": "Millie-Qwen4-35B-A3B-Q4-00003-of-00008.gguf",
+      "bytes": 3472885536,
+      "sha256": "49b585a85228b077c1aa3fe5a38acfca22b33d7cc6795a93aa6a5aee42a7ffa8"
+    },
+    {
+      "name": "Millie-Qwen4-35B-A3B-Q4-00004-of-00008.gguf",
+      "bytes": 3473016672,
+      "sha256": "21f03105f00cadb80c66bf9a8b380f84c5429ffec44eebc433d9856477036bff"
+    },
+    {
+      "name": "Millie-Qwen4-35B-A3B-Q4-00005-of-00008.gguf",
+      "bytes": 3480457248,
+      "sha256": "0d0552c53237afcb8fdd11048ca3b912bc9e8250ff8908f18cd90ad10f649451"
+    },
+    {
+      "name": "Millie-Qwen4-35B-A3B-Q4-00006-of-00008.gguf",
+      "bytes": 3475015584,
+      "sha256": "2321b20398d1b792fa9fcbd34d91e8cc30b073b0a0c7e2f925eaff53fdc5a982"
+    },
+    {
+      "name": "Millie-Qwen4-35B-A3B-Q4-00007-of-00008.gguf",
+      "bytes": 3494613088,
+      "sha256": "abe82e7f05d3a79e56e0f52cb02911d324d0ab1996cea8fda1da9def410da4f4"
+    },
+    {
+      "name": "Millie-Qwen4-35B-A3B-Q4-00008-of-00008.gguf",
+      "bytes": 2618498016,
+      "sha256": "713f0d3e08b93e6d929ba71be3dd09d72488829ec70750a476b74d13d2b291d9"
+    },
+    {
+      "name": "flash-router.bin",
+      "bytes": 2877952,
+      "sha256": "de62940aa972668f9b27f30477985e091908eaeb4eab469315c80bad2c86deb9"
+    }
+  ],
+  "hyperconnections": "q8",
+  "previous_revisions": [
+    "87a477e212f0a764b7a9feb05215876c509f9a8c"
+  ],
+  "product_id": "millie-qwen4-35b-a3b-q4",
+  "product_version": "1.0.0"
+}

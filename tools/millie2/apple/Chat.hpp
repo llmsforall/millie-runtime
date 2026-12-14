@@ -10,7 +10,8 @@ inline std::string render(const Json& request,const std::string& source,bool gen
     auto messages=request.at("messages");
     if(!messages.is_array()||messages.empty()) throw std::invalid_argument("messages must be a nonempty array");
     for(auto& message:messages) {
-        const auto role=message.at("role").get<std::string>();
+        auto role=message.at("role").get<std::string>();
+        if(role=="developer")message["role"]=role="system";
         if(role!="system"&&role!="user"&&role!="assistant"&&role!="tool")
             throw std::invalid_argument("Unsupported message role: "+role);
         if(message.contains("content")&&message["content"].is_array()) {
@@ -50,7 +51,9 @@ inline size_t utf8Prefix(const std::string& bytes,size_t count) {
 // Keep markers and incomplete UTF-8 out of streamed user-visible deltas.
 class ChatStream {
     std::string pending;
+    std::string reasoningTail;
     bool thinking;
+    bool afterThinking=false;
     Json tools;
     std::string completionId;
     int callIndex=0;
@@ -75,6 +78,23 @@ class ChatStream {
     }
     void arguments(const std::string& fragment) {
         emit({{"tool_calls",Json::array({{{"index",callIndex-1},{"function",{{"arguments",fragment}}}}})}});
+    }
+    void text(std::string fragment,bool thinkingEnds=false) {
+        if (thinking) {
+            fragment=std::move(reasoningTail)+fragment;
+            const auto last=fragment.find_last_not_of(" \t\r\n");
+            const size_t boundary=last==std::string::npos?0:last+1;
+            if(boundary)emit({{"reasoning_content",fragment.substr(0,boundary)}});
+            reasoningTail=thinkingEnds?std::string():fragment.substr(boundary);
+            return;
+        }
+        if(afterThinking){
+            const auto start=fragment.find_first_not_of("\r\n");
+            if(start==std::string::npos)return;
+            fragment.erase(0,start);
+            afterThinking=false;
+        }
+        if(!fragment.empty())emit({{"content",std::move(fragment)}});
     }
     // Consumes what it can of an open call. Returns false when it needs more output.
     bool call(bool final,bool truncated) {
@@ -141,9 +161,9 @@ public:
             const std::string marker=thinking?"</think>":"<tool_call>";
             auto at=pending.find(marker);
             if(at!=std::string::npos) {
-                if(at) emit({{thinking?"reasoning_content":"content",pending.substr(0,at)}});
+                text(pending.substr(0,at),thinking);
                 pending.erase(0,at+marker.size());
-                if(thinking){thinking=false;continue;}
+                if(thinking){thinking=false;afterThinking=true;continue;}
                 inCall=true;
                 continue;
             }
@@ -153,7 +173,7 @@ public:
             size_t count=pending.size()-hold;
             // A BPE token may end partway through a Unicode codepoint.
             count=utf8Prefix(pending,count);
-            if(count){emit({{thinking?"reasoning_content":"content",pending.substr(0,count)}});pending.erase(0,count);}
+            if(count){text(pending.substr(0,count),final);pending.erase(0,count);}
             if(final&&!truncated&&!pending.empty())throw std::runtime_error("Incomplete UTF-8 output");
             return;
         }

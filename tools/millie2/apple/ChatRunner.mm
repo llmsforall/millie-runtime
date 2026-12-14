@@ -1,5 +1,5 @@
+#include "../ChatProtocol.hpp"
 #include "ios/Generate.hpp"
-#include "../ChatHTTP.hpp"
 #include "DemoTokenizer.hpp"
 #include "cpp-httplib/httplib.h"
 #include <iostream>
@@ -70,9 +70,11 @@ int main(int argc, char **argv) {
                     respond(response, {{"error", {{"message", error.what()}}}}, 400);
                 }
             }});
-            server.Post("/v1/chat/completions", [&](const httplib::Request &request, httplib::Response &response) { @autoreleasepool {
+            auto responses=millie2::responseRoutes(server);
+            server.Post(R"(/v1/(chat/completions|responses))", [&](const httplib::Request &request, httplib::Response &response) { @autoreleasepool {
                 try {
-                    auto body = Json::parse(request.body);
+                    millie2::ChatProtocol protocol(request,responses);
+                    auto body = std::move(protocol.body);
                     const bool thinking = millie2::prepareThinking(body);
                     if (body.contains("reasoning_effort")) {
                         const auto effort = body.at("reasoning_effort").get<std::string>();
@@ -118,11 +120,11 @@ int main(int argc, char **argv) {
                         {"stream_attention", attention == "streamed"}};
                     generation.update(sampling);
                     if (profile) generation["kv_profile"] = profile->json();
-                    response.set_chunked_content_provider("text/event-stream",
-                        [&, generation = std::move(generation), ids = std::move(ids), body = std::move(body), tools, thinking](size_t, httplib::DataSink &sink) { @autoreleasepool {
-                            const std::string requestId = "chatcmpl-" + std::string(NSUUID.UUID.UUIDString.UTF8String);
-                            return millie2::streamReply(sink, requestId, alias, thinking, tools,
-                                generation.at("max_tokens").get<size_t>(), vocab, [&](auto emit) {
+                    const std::string requestId=NSUUID.UUID.UUIDString.UTF8String;
+                    millie2::serveChatReply(request,response,std::move(protocol),requestId,alias,thinking,tools,maxTokens,
+                        [&,generation=std::move(generation),ids=std::move(ids),body=std::move(body)]
+                        (const millie2::EmitReply &emit,const millie2::StopReply &stop){ @autoreleasepool {
+                                auto emitToken=[&](uint32_t token){emit(vocab.at(token));};
                                 std::lock_guard lock(inference);
                                 auto options = generation;
                                 std::string pendingName;
@@ -173,9 +175,9 @@ int main(int argc, char **argv) {
                                 try {
                                     result = millie_apple::generate(model, assets, scratch, options,
                                         [&](const char *) {
-                                            if (!sink.is_writable()) throw std::runtime_error("Client disconnected");
+                                            if (stop()) throw std::runtime_error("Client disconnected");
                                         },
-                                        emit);
+                                        emitToken);
                                 } catch (...) {
                                     if (!pendingName.empty()) {
                                         std::error_code ignored;
@@ -200,8 +202,9 @@ int main(int argc, char **argv) {
                                           << ", generated " << result.at("tokens").size()
                                           << " in " << result.at("decode_seconds") << " decode seconds\n";
                                 return millie2::ChatUsage{prompt, result.at("tokens").size(), reused};
-                            });
                         }});
+                } catch (const millie2::PreviousResponseNotFound &error) {
+                    respond(response, {{"error", {{"message", error.what()}}}}, 404);
                 } catch (const std::exception &error) {
                     respond(response, {{"error", {{"message", error.what()}}}}, 400);
                 }

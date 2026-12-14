@@ -5,6 +5,10 @@ It uses expert streaming and attention streaming to run models whose weights and
 The [Millie 2 paper](https://arxiv.org/abs/2611.41874) describes both methods.
 The runtime also uses custom quantization formats for Millie's weights and supports both text and image input.
 
+## Millie-Qwen4
+
+Run [Millie-Qwen4](tools/millie2/README.md#millie-qwen4) from the pinned Hugging Face snapshot with `millie-chat`. The macOS package includes its DFlash draft and vision projector. The [iPhone example](tools/millie2/apple/tutorial/README.md) uses the same Runtime source, model manifest, and draft as the app.
+
 ## Millie 2
 
 [Millie 2 Flash Preview](https://huggingface.co/llmsforall/Millie-2-Flash-Preview-2026-12-05) runs on Apple Silicon, iPhone, Linux x86-64 and Windows x86-64. Use the eight published GGUF shards and the trained lookahead router. The macOS runtime defaults to Q8_0 hyperconnections. The runtime supports persistent Q8 KV caching. Apple devices use streamed attention and the Linux and Windows backends use native attention. See the [Millie 2 Flash Preview instructions](tools/millie2/README.md#millie-2-flash-preview).
@@ -36,8 +40,9 @@ curl -N http://127.0.0.1:28297/v1/chat/completions \
 ```
 
 The answer arrives as text fragments in `choices[0].delta.content`, followed by
-`data: [DONE]`. The endpoint requires `"stream": true`. For Ternary, start the
-server with the Ternary model directory and use `millie-2-ternary` in the request.
+`data: [DONE]`. Omit `"stream"` to receive one JSON response. For Ternary, start
+the server with the Ternary model directory and use `millie-2-ternary` in the
+request. The desktop server also supports `/v1/responses` and function tools.
 
 The server listens on `127.0.0.1:28297` and works with Millie CLI. On Linux,
 the launcher uses Vulkan, the model’s MTP head, disk-backed experts and host

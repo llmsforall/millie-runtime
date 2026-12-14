@@ -3,6 +3,11 @@
 
 namespace millie2::flash {
 inline const std::string alias="millie-2-flash-preview";
+inline std::string modelAlias(const std::filesystem::path &firstShard) {
+    if (firstShard.filename() == "Millie-Qwen4-35B-A3B-Q4-00001-of-00008.gguf")
+        return "llmsforall/Millie-Qwen4-35B-A3B-Q4";
+    return alias;
+}
 // The reference chat encoder uses json.dumps with its default separators.
 inline std::string schemaText(const Json &value) {
     if(!value.is_structured())return value.dump();
@@ -15,9 +20,9 @@ inline std::string schemaText(const Json &value) {
     }
     return result+(object?"}":"]");
 }
-inline Json chatRequest(const Json &body) {
+inline Json chatRequest(const Json &body, bool vision = false, const std::string &model = alias) {
     if(!body.is_object() || !body.value("stream",false))throw std::invalid_argument("Millie chat requires stream=true");
-    if(body.contains("model") && body.at("model")!=alias)throw std::invalid_argument("Unknown model");
+    if(body.contains("model") && body.at("model")!=model)throw std::invalid_argument("Unknown model");
     Json schemas=Json::array();
     const auto tools=body.value("tools",Json::array());
     if(!tools.is_array())throw std::invalid_argument("Expected tool definitions");
@@ -35,16 +40,27 @@ inline Json chatRequest(const Json &body) {
         const auto role=message.at("role").get<std::string>();
         const auto value=message.value("content",Json(nullptr));
         std::string content;
+        Json parts;
         if(value.is_string())content=value.get<std::string>();
         else if(value.is_array()){
+            const bool hasImage=vision && role=="user" && std::any_of(value.begin(),value.end(),[](const Json &part){
+                return part.is_object() && part.value("type","")=="image_url";
+            });
             for(const auto &part:value){
-                if(part.value("type","")!="text")throw std::invalid_argument("Expected text input");
-                content+=part.at("text").get<std::string>();
+                const auto type=part.value("type","");
+                if(type=="text"){
+                    const auto text=part.at("text").get<std::string>();
+                    if(hasImage)parts.push_back({{"text",text}});
+                    else content+=text;
+                }else if(type=="image_url" && hasImage){
+                    parts.push_back({{"image",part.at("image_url").at("url").get<std::string>()}});
+                }else throw std::invalid_argument("Expected text input or an image on a vision-enabled server");
             }
         }else if(!value.is_null())throw std::invalid_argument("Expected message content");
         if((role=="system" || role=="developer") && turns.empty() && !sawSystem){system=content;sawSystem=true;}
         else if(role=="user" || role=="system" || role=="developer" || role=="tool" || role=="assistant"){
             Json turn={{"role",role=="developer"?"system":role},{"text",content}};
+            if(!parts.is_null())turn["parts"]=std::move(parts);
             if(role=="assistant"){
                 Json calls=Json::array();
                 for(const auto &call:message.value("tool_calls",Json::array())){

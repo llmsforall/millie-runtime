@@ -1,3 +1,4 @@
+#include "../ChatProtocol.hpp"
 #include "Checkpoint.hpp"
 #include "Sampler.hpp"
 #include "../apple/flash/Model.hpp"
@@ -106,11 +107,9 @@ struct Engine {
         if(gpuLayers && flashDevice())backend="vulkan";
         if(backend=="vulkan")maxBatch=(cpuExperts==0 && gpuLayers==41)?1024:512;
         if(cacheBytes && backend=="cpu")throw std::runtime_error("Flash expert cache needs a Vulkan GPU");
-        if(cacheBytes)p.use_extra_bufts=false; // Upload the original GGUF expert layout.
-#ifdef _WIN32
-        // A CPU-only launch can read the quantized weights directly from the mapping.
-        if(backend=="cpu")p.use_extra_bufts=false;
-#endif
+        // Keep CPU-only weights in their file mappings. The GPU expert cache
+        // also needs the original GGUF layout for its uploads.
+        if(cacheBytes || backend=="cpu")p.use_extra_bufts=false;
         if(cpuExperts){
             std::string layers="0";
             for(int i=1;i<cpuExperts;++i)layers+="|"+std::to_string(i);
@@ -259,28 +258,31 @@ static int serve(int argc,const char *const *argv){
         }
         const auto profile=std::to_string(layers)+"-"+std::to_string(cpuExperts)+"-"+std::to_string(expertCacheMiB);
         Engine engine(fs::u8path(argv[1]),fs::u8path(argv[2])/profile,layers,cpuExperts,threads,size_t(expertCacheMiB)<<20);
+        const auto model=modelAlias(fs::u8path(argv[1]));
         std::mutex inference;
         std::atomic<uint64_t> id{0};httplib::Server server;
-        millie2::chatMetadata(server,alias,argv[4],context,{{"backend",engine.backend},{"resident_experts",64},{"expert_bias",0.5},{"exception",false},
+        millie2::chatMetadata(server,model,argv[4],context,{{"backend",engine.backend},{"resident_experts",64},{"expert_bias",0.5},{"exception",false},
             {"kv_type","Q8_0"},{"hyperconnection_precision","bf16"},{"attention","native"},{"gpu_layers",engine.backend=="vulkan"?layers:0},{"cpu_expert_layers",cpuExperts},{"threads",threads},{"expert_cache_mib",expertCacheMiB}});
         server.Post("/tokenize",[&](const auto &req,auto &res){try{
             auto body=Json::parse(req.body);Tokens ids;
             append(ids,engine.vocab,body.value("content",body.value("prompt",std::string())),true);
             millie2::respond(res,{{"tokens",ids}});
         }catch(const std::exception &e){millie2::respond(res,{{"error",{{"message",e.what()}}}},400);}});
-        server.Post("/v1/chat/completions",[&](const auto &req,auto &res){try{
-            auto body=Json::parse(req.body);auto request=chatRequest(body);auto prompt=format(engine.vocab,request);
+        auto responses=millie2::responseRoutes(server);
+        server.Post(R"(/v1/(chat/completions|responses))",[&](const auto &req,auto &res){try{
+            millie2::ChatProtocol protocol(req,responses);const auto &body=protocol.body;auto request=chatRequest(body,false,model);auto prompt=format(engine.vocab,request);
             if(prompt.ids.size()>=size_t(context))throw std::invalid_argument("Prompt fills the Flash context");
             size_t budget=request.value("max_tokens",size_t(context)-prompt.ids.size());
             if(prompt.ids.size()+budget>size_t(context))throw std::invalid_argument("Requested output exceeds Flash context");
             auto tools=body.value("tools",Json::array());
-            res.set_chunked_content_provider("text/event-stream",[&,budget,request=std::move(request),prompt=std::move(prompt),tools=std::move(tools)](size_t,httplib::DataSink &sink){
-                std::lock_guard guard(inference);
-                return millie2::streamTextReply(sink,"chatcmpl-"+std::to_string(++id),alias,
-                    request.at("promptTemplate").value("thinkingBudgetTokens",0)>0,tools,budget,
-                    [&](auto emit){return engine.reply(prompt,request,budget,emit);});
-            });
-        }catch(const std::exception &e){millie2::respond(res,{{"error",{{"message",e.what()}}}},400);}});
+            const bool thinking=request.at("promptTemplate").value("thinkingBudgetTokens",0)>0;
+            millie2::serveChatReply(req,res,std::move(protocol),std::to_string(++id),model,thinking,std::move(tools),budget,
+                [&,budget,request=std::move(request),prompt=std::move(prompt)](const auto &emit,const auto &stop){
+                    std::lock_guard guard(inference);
+                    if (stop()) throw std::runtime_error("Client disconnected");
+                    return engine.reply(prompt,request,budget,emit);
+                });
+        }catch(const millie2::PreviousResponseNotFound &e){millie2::respond(res,{{"error",{{"message",e.what()}}}},404);}catch(const std::exception &e){millie2::respond(res,{{"error",{{"message",e.what()}}}},400);}});
         if(!server.listen("127.0.0.1",port))throw std::runtime_error("Could not listen on localhost");
         return 0;
     }catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}

@@ -36,14 +36,26 @@ inline std::vector<std::string> readTokenBytes(const std::filesystem::path& toke
     return vocab;
 }
 
+inline Json codexModelList(const std::string &model,int context,bool vision=false) {
+    Json metadata={{"slug",model},{"display_name",model},{"description","Millie local model"},
+        {"supported_reasoning_levels",Json::array()},{"shell_type","shell_command"},{"visibility","list"},
+        {"supported_in_api",true},{"priority",0},{"base_instructions","You are Millie. Use the provided tools to complete coding tasks and verify your work."},
+        {"supports_reasoning_summaries",false},{"support_verbosity",false},{"truncation_policy",{{"mode","tokens"},{"limit",context/2}}},
+        {"supports_parallel_tool_calls",false},{"context_window",context},{"experimental_supported_tools",Json::array()},
+        {"input_modalities",Json::array({"text"})},{"supports_search_tool",false}};
+    if(vision)metadata["input_modalities"].push_back("image");
+    return {{"models",Json::array({std::move(metadata)})}};
+}
+
 inline void chatMetadata(httplib::Server& server, const std::string& alias,
-                         const std::string& digest, int context, const Json& runtime = Json::object()) {
+                         const std::string& digest, int context, const Json& runtime = Json::object(),
+                         bool vision = false) {
     if (const char* origin = std::getenv("MILLIE_CORS_ORIGIN"); origin && *origin) {
         const std::string allowed(origin);
         if (allowed.find_first_of("\r\n") != std::string::npos || allowed == "*")
             throw std::invalid_argument("Expected one CORS origin");
         server.set_default_headers({{"Access-Control-Allow-Origin", allowed}});
-        server.Options(R"(/v1/(models|chat/completions))", [allowed](const httplib::Request& req, httplib::Response& res) {
+        server.Options(R"(/v1/(models|chat/completions|responses))", [allowed](const httplib::Request& req, httplib::Response& res) {
             if (req.get_header_value("Origin") != allowed) {
                 res.status = 403;
                 return;
@@ -55,7 +67,8 @@ inline void chatMetadata(httplib::Server& server, const std::string& alias,
     }
     server.set_payload_max_length(32 * 1024 * 1024);
     server.Get("/health", [](const auto &, auto &response) { respond(response, {{"status", "ok"}}); });
-    server.Get("/v1/models", [alias](const auto &, auto &response) {
+    server.Get("/v1/models", [alias,context,vision](const auto &request, auto &response) {
+        if(request.has_param("client_version"))return respond(response,codexModelList(alias,context,vision));
         respond(response, {{"object", "list"}, {"data", Json::array({{{"id", alias}, {"object", "model"}}})}});
     });
     server.Get("/props", [alias, digest, context, runtime](const auto &, auto &response) {
@@ -112,6 +125,17 @@ struct ChatUsage {
     size_t prompt, completion, cached;
 };
 
+inline int64_t chatCreated() {
+    using namespace std::chrono;
+    return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
+}
+
+inline Json chatUsage(const ChatUsage &usage) {
+    return {{"prompt_tokens", usage.prompt}, {"completion_tokens", usage.completion},
+            {"total_tokens", usage.prompt + usage.completion},
+            {"prompt_tokens_details", {{"cached_tokens", usage.cached}}}};
+}
+
 // Polls the client socket at most every 250 ms. Backends call it between
 // batches so a closed request stops prefill or decode instead of finishing.
 class DisconnectProbe {
@@ -137,8 +161,9 @@ template<class Generate>
 bool streamTextReply(httplib::DataSink& sink, const std::string& requestId, const std::string& alias,
                  bool thinking, const Json& tools, size_t maxTokens,
                  Generate generate) {
+    const auto created = chatCreated();
     auto chunk = [&](Json delta, Json reason = nullptr) -> Json {
-        return {{"id", requestId}, {"object", "chat.completion.chunk"}, {"model", alias},
+        return {{"id", requestId}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", alias},
                 {"choices", Json::array({{{"index", 0}, {"delta", delta}, {"finish_reason", reason}}})}};
     };
     auto send = [&](const Json& message) {
@@ -167,9 +192,7 @@ bool streamTextReply(httplib::DataSink& sink, const std::string& requestId, cons
         parser.feed("", true, atLimit);
         auto reason = atLimit ? "length" : parser.hasCalls() ? "tool_calls" : "stop";
         auto finished = chunk(Json::object(), reason);
-        finished["usage"] = {{"prompt_tokens", usage.prompt}, {"completion_tokens", usage.completion},
-                             {"total_tokens", usage.prompt + usage.completion},
-                             {"prompt_tokens_details", {{"cached_tokens", usage.cached}}}};
+        finished["usage"] = chatUsage(usage);
         send(finished);
         const std::string done = "data: [DONE]\n\n";
         if (!sink.write(done.data(), done.size())) return false;

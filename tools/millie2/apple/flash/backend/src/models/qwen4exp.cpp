@@ -2328,7 +2328,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             archive.gpu_kv && archive.gpu_kv->type==GGML_TYPE_I8 &&
             (archive.metal_prefix_pools>=flash_history::pools || partial_gpu_copy) &&
             !archive.sets && !getenv("PHONE_GROUP_ARCHIVE_PREFILL");
-        const bool grouped_verification=pools->batch_rba && q->ne[2]>=2 && q->ne[2]<=4 &&
+        const int grouped_width=getenv("PHONE_BATCH_RBA_WIDTH_FIVE")?5:4;
+        const bool grouped_verification=pools->batch_rba && q->ne[2]>=2 && q->ne[2]<=grouped_width &&
             getenv("PHONE_BATCH_RBA_GROUPED_KV");
         const bool prefill_bank=grouped_verification || getenv("PHONE_STABLE_ARCHIVE_PREFILL");
         const bool stable=!sliced && (grouped_verification || getenv("PHONE_STABLE_ARCHIVE_BANK")) &&
@@ -2338,7 +2339,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                           (k->type==GGML_TYPE_F16 || k->type==GGML_TYPE_Q8_0);
         if(stable){
             // Adaptive verification keeps the same slots as its width changes.
-            cells=prefill_bank?8448:2304;
+            cells=prefill_bank?(grouped_verification && grouped_width==5?10496:8448):2304;
             if(!prefill_bank && getenv("PHONE_STABLE_ARCHIVE_RECORDS"))
                 cells=4*atoi(getenv("PHONE_STABLE_ARCHIVE_RECORDS"));
             absolute=false;
@@ -2355,7 +2356,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const int flag_offset=(attention_rows+2*list_stride)*q->ne[2]*sizeof(ggml_fp16_t);
         // Reuse the same KV planes between four-row prefill and scalar decode.
         // Each operation lays out only its own mask, row list, and unpack flags.
-        const int64_t sidecar_rows=stable && prefill_bank?4:q->ne[2];
+        const int64_t sidecar_rows=stable && prefill_bank?(grouped_verification?grouped_width:4):q->ne[2];
         const int64_t sidecar_halves=(attention_rows+2*list_stride)*sidecar_rows+((gpu_unpack || gpu_copy)?cells/2:0);
         const size_t kv_stride=ggml_row_size(k->type,features);
         const int64_t storage_rows=shared?data_rows+(2*sidecar_halves+kv_stride-1)/kv_stride:cells;

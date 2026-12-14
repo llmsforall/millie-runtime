@@ -811,8 +811,8 @@ kernel void phone_archive_score_q8_impl(device const float *q,device const uchar
         char code=stage_keys?((const threadgroup char*)tile)[(c+j)*132+col]:as_type<char>(rows[j][col]);
         return restore_key(j,code);
     };
-const bool query_valid=r<4 || (!full_single && cfg[8]>=2);
-const bool extra_query_valid=!three_queries || r<4;
+const bool query_valid=(r<4 || (!full_single && cfg[8]>=2)) && token+r/4<cfg[10];
+const bool extra_query_valid=(!three_queries || r<4) && token+2+r/4<cfg[10];
 const uint qoffset=(token+r/4)*cfg[2]+(r%4)*cfg[3];
 simdgroup_float8x8 first(0.f),second(0.f),ma,mb;
 simdgroup_float8x8 first_extra(0.f),second_extra(0.f),ma_extra;
@@ -855,7 +855,7 @@ for(uint j=0;j<2;j++){
  float total=((a+b)+cc)+d;
  if(full_single){
      if(r==0 && block+c+j<B)output[block+c+j]=total/11.313708498984761f;
- }else if((r==0 || (cfg[8]>=2 && r==4)) && block+c+j<B){
+ }else if(query_valid && (r==0 || (cfg[8]>=2 && r==4)) && block+c+j<B){
      const uint id=candidates?uint(plan[2+block+c+j]):block+c+j;
      output[(token+r/4)*cfg[1]+block+c+j]=id<cfg[0]?total/11.313708498984761f:((const device float*)live)[id-cfg[0]];
  }

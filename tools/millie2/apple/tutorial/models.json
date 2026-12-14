@@ -1,0 +1,28 @@
+[
+  {
+    "repo": "llmsforall/Millie-2-Ternary",
+    "revision": "77067942a1bf171a6982ecb369906b9da5cd1d84",
+    "backend": "ternary",
+    "entry": "Millie-2-Ternary.gguf",
+    "files": [
+      {
+        "name": "Millie-2-Ternary.gguf",
+        "bytes": 36892250112,
+        "sha256": "1443c0b954df06e3ae77f13c38f34e32a7533448c1cfc7ee97ce63ee7d055377"
+      }
+    ]
+  },
+  {
+    "repo": "llmsforall/Millie-2-Q3",
+    "revision": "65bcfb77517cf8172195f8e929d8e5f47622758c",
+    "backend": "q3",
+    "entry": "Millie-2-Q3.gguf",
+    "files": [
+      {
+        "name": "Millie-2-Q3.gguf",
+        "bytes": 56341281376,
+        "sha256": "d118fb9305bb2df61731511452f3977bf3af1f7ceb4c533df55bf066aa65d2cd"
+      }
+    ]
+  }
+]

@@ -474,10 +474,11 @@ static void advance(llama_context *ctx,int end){
     const char *setting=getenv("PHONE_HISTORY_WINDOW");
     if(!setting)return;
     const int window=atoi(setting),first=4*pools;
-    if(end-first<window || end%4)return;
+    const int boundary=end-end%4;
+    if(boundary-first<window || (boundary!=end && !getenv("PHONE_PREFILL_LAYER_ARCHIVE")))return;
     const auto spill_start=ggml_time_us();
     llama_synchronize(ctx);
-    const int stop=end-4,add=(stop-first)/4;
+    const int stop=boundary-4,add=(stop-first)/4;
     auto *mem=static_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
     const auto &cells=mem->get_mem_attn()->get_cells(0);
     std::vector<int> mapping(stop-first,-1);
@@ -1462,7 +1463,8 @@ static void gather_union(ggml_tensor *dst,layer &l){
         std::sort(groups.begin(),groups.end(),[](const auto &a,const auto &b){return a.first<b.first;});
     }
     thread_local std::vector<uint8_t> claimed;
-    const bool grouped_verification=nt>=2 && nt<=4 && getenv("PHONE_BATCH_RBA_GROUPED_KV");
+    const int grouped_width=getenv("PHONE_BATCH_RBA_WIDTH_FIVE")?5:4;
+    const bool grouped_verification=nt>=2 && nt<=grouped_width && getenv("PHONE_BATCH_RBA_GROUPED_KV");
     if(stable){
         GGML_ASSERT(!absolute && (nt==1 || nt==4 || grouped_verification) && list_stride && cap/4>=budget*nt+nt);
         claimed.assign(cap/4,0);

@@ -470,10 +470,12 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 const bool three=!plan && !append_live && q->ne[2]==3 && index->ne[2]>=16384 &&
                     getenv("PHONE_BATCH_RBA_GROUPED_KV");
                 const bool four=three || (!plan && q->ne[2]%4==0 && (append_live || getenv("PHONE_FOUR_SELECTOR_QUERIES")));
-                const uint32_t queries=four?4:(getenv("PHONE_Q8_PAIR_INDEX") && !plan && q->ne[2]%2==0?2:1);
+                const bool paired=getenv("PHONE_Q8_PAIR_INDEX") && !plan &&
+                    (q->ne[2]%2==0 || (!append_live && q->ne[2]==5 && index->ne[2]>=16384));
+                const uint32_t queries=four?4:paired?2:1;
                 uint32_t cfg[]={uint32_t(index->ne[2]),uint32_t(node->ne[0]),uint32_t(q->nb[2]/4),uint32_t(q->nb[1]/4),
                                uint32_t(plan!=nullptr),uint32_t(live?live->nb[2]:0),uint32_t(live && live->type==GGML_TYPE_F32),groups,queries,
-                               uint32_t(append_live?live->nb[1]/sizeof(float):0)};
+                               uint32_t(append_live?live->nb[1]/sizeof(float):0),uint32_t(q->ne[2])};
                 const bool native_round=!append_live && getenv("PHONE_NATIVE_SELECTOR_ROUND") && ggml_metal_device_get_props(ctx->dev)->has_bfloat;
                 const bool staged=!plan && !append_live && !four && index->ne[2]>=16384 && getenv("PHONE_STAGE_SELECTOR_KEYS");
                 const char *kernel=four?(native_round?"phone_archive_score_q8_bfloat_four":"phone_archive_score_q8_four"):
