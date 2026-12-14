@@ -27,20 +27,26 @@ struct WarmSession {
     std::optional<millie2::Checkpoint> checkpoint;
 };
 
+struct VisionPrompt {
+    static constexpr size_t embeddingWidth = 2560;
+    nm::RopePositions positions;
+    std::map<int, std::vector<float>> embeddings;
+};
+
 inline nm::J generate(const std::filesystem::path &modelPath,
                       const std::filesystem::path &resources,
                       const std::filesystem::path &scratchParent,
                       const nm::J &request,
                       const std::function<void(const char *)> &progress = [](const char *) {},
                       const std::function<void(int)> &emitToken = [](int) {},
-                      WarmSession *warm = nullptr) {
+                      WarmSession *warm = nullptr, const VisionPrompt *vision = nullptr) {
     const auto quant = request.value("quant", std::string("q3"));
     if (quant != "q3" && quant != "ternary") {
         throw std::runtime_error("quant must be q3 or ternary");
     }
     const bool ternary = quant == "ternary";
 #if TARGET_OS_OSX && !defined(MILLIE_MAC_CHAT)
-    if (!ternary) return generateMacQ3(modelPath, resources, scratchParent, request, progress, emitToken);
+    if (!ternary && !vision) return generateMacQ3(modelPath, resources, scratchParent, request, progress, emitToken);
 #endif
     const auto assets = resources / (ternary ? "assets-ternary" : "assets");
     const bool streamAttention = request.value("stream_attention", false);
@@ -173,6 +179,28 @@ inline nm::J generate(const std::filesystem::path &modelPath,
         session.model = std::make_unique<nm::Model>(modelPath.string(), assets.string(), residents, prefixBias, true, false, false);
     }
     auto &model = *session.model;
+    struct ClearVision {
+        nm::Model &model;
+        ~ClearVision() {
+            model.ropePositions.clear();
+            model.imageEmbeddings.clear();
+        }
+    } clearVision{model};
+    if (vision) {
+        if (!saveName.empty() || vision->positions.size() != prompt.size()) {
+            throw std::runtime_error("Invalid vision positions or image checkpoint request");
+        }
+        model.ropePositions = vision->positions;
+        for (const auto &[position, embedding] : vision->embeddings) {
+            if (position < 0 || size_t(position) >= prompt.size() ||
+                embedding.size() != VisionPrompt::embeddingWidth) {
+                throw std::runtime_error("Invalid Millie 2 image embedding");
+            }
+            model.imageEmbeddings.emplace(position, nm::bf(nm::A(embedding.data(),
+                {int(VisionPrompt::embeddingWidth)}, nm::mx::float32)));
+        }
+    }
+
     if (model.w.manifest.at("model_sha256") != policy.at("model_sha256")) {
         throw std::runtime_error("Sampling policy and model identity differ");
     }
