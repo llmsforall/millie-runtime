@@ -280,20 +280,22 @@ inline nm::J generate(const std::filesystem::path &modelPath,
             !std::equal(state.history.begin(), state.history.end(), prompt.begin())) {
             throw std::runtime_error("Saved prefix tokens do not match the prompt");
         }
-        if (metadata.value("kv_profile", FixedKVProfile{}.json()) != kvProfile.json()) {
-            throw std::runtime_error("Saved prefix has a different attention residency profile");
+        if (metadata.contains("kv_profile")) {
+            FixedKVProfile::fromJSON(metadata.at("kv_profile"));
         }
         if (metadata.contains("resident_blocks")) {
             auto logical = metadata.at("resident_blocks").get<std::vector<std::vector<int>>>();
             if (logical.size() != kv->logical.size()) {
                 throw std::runtime_error("Invalid saved attention layer count");
             }
-            for (const auto &layer : logical) {
-                if (layer.size() > size_t(kvProfile.blocks()) ||
-                    std::any_of(layer.begin(), layer.end(), [&](int id) {
+            for (auto &layer : logical) {
+                if (std::any_of(layer.begin(), layer.end(), [&](int id) {
                         return id < 0 || size_t(id) >= loadedPrefixTokens / 4;
                     }) || std::set<int>(layer.begin(), layer.end()).size() != layer.size()) {
                     throw std::runtime_error("Invalid saved attention residency");
+                }
+                if (layer.size() > size_t(kvProfile.blocks())) {
+                    layer.erase(layer.begin(), layer.end() - kvProfile.blocks());
                 }
             }
             kv->logical = std::move(logical);

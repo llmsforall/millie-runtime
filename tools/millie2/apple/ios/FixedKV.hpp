@@ -17,8 +17,8 @@ struct FixedKV {
  nm::J selectionTrace=nm::J::array();
  bool disk=false;
  std::function<void()> prepareBatch,finishBatch;
- int attachFloor=4096;
- FixedKV(nm::Model&m,std::string path,FixedKVProfile profile={}):model(m),root(std::move(path)),working(root+"/working"){
+ int attachFloor=16384;
+ FixedKV(nm::Model&m,std::string path,FixedKVProfile profile={}):model(m),root(std::move(path)),working(root+"/working"),attachFloor(std::min(profile.residentTokens,16384)){
   profile.validate();
   std::filesystem::create_directories(working);
   setenv("KV_CACHE_BLOCKS",std::to_string(profile.blocks()).c_str(),1);setenv("KV_RESIDENCY_BIAS",std::to_string(profile.bias).c_str(),1);
@@ -34,7 +34,7 @@ struct FixedKV {
  void packLayerIndex(int l){if(!nm::indexQ8Enabled())return;auto&st=model.states[l];if(!st.count("index_keys"))return;auto keys=st.at("index_keys");nm::V pages;for(int p=0;p*32768<keys.shape(0);p++){auto packed=nm::packIndexQ8(model.kb,nm::mx::contiguous(nm::cut(keys,p*32768,std::min((p+1)*32768,keys.shape(0)))));pages.push_back(packed);st.insert_or_assign(KVStreaming::indexName(p),packed);}nm::mx::eval(pages);st.erase("index_keys");}
  void detach(){if(!stream)return;stream->selector.drain();stream->readers.drain();nm::mx::synchronize();stream->flushRows();for(int l=3;l<48;l+=4){logical[l].assign(stream->logicalLRU[l].begin(),stream->logicalLRU[l].end());auto&t=stream->tail[l];if(!t.empty())KVStreaming::writeAll(stream->files.at(l),t.data(),t.size(),size_t(stream->tailBase[l])*KVStreaming::Row);}stream.reset();flattenIndex();}
  void abandon(){if(stream){stream->selector.drain();stream->readers.drain();nm::mx::synchronize();stream->pendingRows.clear();stream.reset();}model.batchKVEnter={};model.batchKVExit={};}
- void attach(){if(stream||model.pos<attachFloor)return;flattenIndex();if(disk)setenv("KV_PREBUILT","1",1);else unsetenv("KV_PREBUILT");stream=std::make_unique<KVStreaming>(model,3,working);disk=true;unsetenv("KV_PREBUILT");for(int l=3;l<48;l+=4)for(int id:logical[l]){stream->logicalLRU[l].push_back(id);stream->logical[l][id]=std::prev(stream->logicalLRU[l].end());}}
+ void attach(){if(stream||(!disk&&model.pos<attachFloor))return;flattenIndex();if(disk)setenv("KV_PREBUILT","1",1);else unsetenv("KV_PREBUILT");stream=std::make_unique<KVStreaming>(model,3,working);disk=true;unsetenv("KV_PREBUILT");for(int l=3;l<48;l+=4)for(int id:logical[l]){stream->logicalLRU[l].push_back(id);stream->logical[l][id]=std::prev(stream->logicalLRU[l].end());}}
  nm::A step(int token){attach();auto out=model.step(token);if(stream)stream->flushRows();return out;}
  void loadLayer(int l,int pos){
   flattenIndexLayer(l,true);
@@ -106,7 +106,7 @@ struct FixedKV {
     if(n==1){if(finishBatch)finishBatch();model.batchKVEnter={};model.batchKVExit={};logits=step(ids[start]);detach();}
     else {if(prepareBatch)prepareBatch();logits=model.prefillChunk(std::vector<int>(ids.begin()+start,ids.begin()+start+n),true);if(finishBatch)finishBatch();}
     model.batchKVEnter={};model.batchKVExit={};
-    if(!disk&&model.pos>=4096){attach();detach();}
+    if(!disk&&model.pos>=attachFloor){attach();detach();}
    }
   }catch(...){if(finishBatch)finishBatch();model.batchKVEnter={};model.batchKVExit={};throw;}
   attach();return logits;

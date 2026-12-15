@@ -725,14 +725,18 @@ kernel void phone_rba_moments(device const float *scores,device const int *posit
         if(lane==0){out[tile]=full.x;out[tiles+tile]=full.y;}
     }
 }
+struct phone_rba_bonus_cfg {
+    uint cols;
+    float bias;
+};
 kernel void phone_rba_bonus(device const float *raw,device const float *sums,device const uint *bits,
-                            device const int *position,device float *out,constant uint &cols,uint id [[thread_position_in_grid]]){
-    if(id>=cols)return;
+                            device const int *position,device float *out,constant phone_rba_bonus_cfg &cfg,uint id [[thread_position_in_grid]]){
+    if(id>=cfg.cols)return;
     const uint count=uint(position[0])/4;
     if(id>=count){out[id]=-INFINITY;return;}
     const float mean=sums[0]/float(count);
     const float sigma=sqrt(max(0.f,sums[1]/float(count)-mean*mean));
-    out[id]=raw[id]+((bits[id/32]>>(id%32))&1u)*(.5f*sigma);
+    out[id]=raw[id]+((bits[id/32]>>(id%32))&1u)*(cfg.bias*sigma);
 }
 
 #include <metal_simdgroup_matrix>
@@ -931,9 +935,9 @@ kernel void phone_rba_score_residents(device const int *plan,device const half4 
 
 kernel void phone_rba_candidate_keys(device const int *plan,device const half4 *archive,
                                     device const uchar *live,device half4 *out,constant uint4 &shape,
-                                    uint tid [[thread_position_in_grid]]){
+                                    constant uint &max_rows,uint tid [[thread_position_in_grid]]){
     const uint row=tid/32,lane=tid%32;
-    if(row>=16385)return;
+    if(row>=max_rows)return;
     half4 key=half4(0);
     if(row<uint(plan[1])){
         const uint id=uint(plan[row+2]);

@@ -75,11 +75,18 @@ namespace {
 namespace fs = std::filesystem;
 using Tokens = std::vector<llama_token>;
 constexpr int limit = 1048576;
+constexpr size_t defaultHistoryWindow = 16384;
 constexpr size_t widePrefillMinTokens = 512;
-constexpr size_t minLayerPrefix = 8192;
+constexpr size_t minLayerPrefix = 4096;
 constexpr size_t maxBootstrapPrefix = 65536;
 constexpr size_t bootstrapPrefillStep = 4096;
 constexpr size_t minLayerPrefillTokens = 2048;
+
+size_t configuredHistoryWindow() {
+    const char *setting = getenv("PHONE_HISTORY_WINDOW");
+    const int parsed = setting ? atoi(setting) : 0;
+    return parsed >= 2048 ? size_t(parsed) : defaultHistoryWindow;
+}
 
 // Macs with 24 GB or more keep the profile's expert slots on long prompts and
 // prefill the streamed archive in wider batches. iPhones, iPads and smaller
@@ -350,7 +357,7 @@ struct FlashRequestProfile {
         previous.try_emplace(key,old?std::optional<std::string>(old):std::nullopt);
         unsetenv(key);
     }
-    explicit FlashRequestProfile(bool active,bool wideArchive,bool compactArchive){
+    explicit FlashRequestProfile(bool active,bool wideArchive,bool compactArchive,bool clampPrefillSlots=true){
         if(!active && !wideArchive)return;
         const char *eligible=getenv("PHONE_FLASH_RESIDENTS") ?: "64";
         const char *slots=getenv("PHONE_PHYSICAL_SLOTS");
@@ -358,8 +365,8 @@ struct FlashRequestProfile {
         // existing memory budget when its logical resident set is larger.
         int capacity=atoi(eligible);
         if (slots && atoi(slots)>0)capacity=std::min(capacity,atoi(slots));
-        // Large archive batches stage only a tile of the logical expert set.
-        if (wideArchive)capacity=std::min(capacity,TARGET_OS_IOS?40:32);
+        // Large non-layer archive batches stage a tile of the logical expert set when memory-bounded.
+        if (wideArchive && clampPrefillSlots)capacity=std::min(capacity,TARGET_OS_IOS?40:32);
         const auto slotCount=std::to_string(capacity);
         // Interleaved archive prefill reads through Metal I/O.
         const bool metalIO=getenv("PHONE_HISTORY_METAL_IO")!=nullptr;
@@ -584,6 +591,8 @@ struct Sequence {
         env[@"PHONE_PHYSICAL_SLOTS"] = compactTier ? @"24" : @"40";
         env[@"PHONE_BIAS"]=@"1.5";
         env[@"PHONE_FLASH_ONE_EXEMPT"]=@"1";
+        env[@"PHONE_RBA_BLOCKS"]=@"4096";
+        env[@"PHONE_RBA_BIAS"]=@"1.0";
         [env removeObjectForKey:@"PHONE_NO_EXCEPTION"];
         if (compactTier) {
             _liveBatchLimit=384;
@@ -600,7 +609,7 @@ struct Sequence {
     }
 #else
     const uint64_t ram=NSProcessInfo.processInfo.physicalMemory;
-    if (ram<=(24ULL<<30) && draftPath && *draftPath &&
+    if (ram<(24ULL<<30) && draftPath && *draftPath &&
             [env[@"PHONE_PHYSICAL_SLOTS"] intValue]>48) {
         env[@"PHONE_PHYSICAL_SLOTS"]=@"48";
     }
@@ -646,10 +655,9 @@ struct Sequence {
         env[@"PHONE_DFLASH_SKIP_ANCHOR"]=@"1";
         env[@"PHONE_DFLASH_FIVE_ROWS"]=@"1";
         const char *overlap=getenv("MILLIE_FLASH_DFLASH_OVERLAP");
-        bool useOverlap=overlap && !strcmp(overlap,"1");
+        bool useOverlap=overlap ? !strcmp(overlap,"1") : (ram>=(11ULL<<30));
 #if TARGET_OS_IOS
         _allowLargeShortBanks=useOverlap;
-        if(!overlap && draftModel && ram>=(11ULL<<30) && !_ipadWidePrefill)useOverlap=true;
 #endif
         if (useOverlap && env[@"PHONE_DIRECT_FIRST"] &&
                 env[@"PHONE_COMPLETE_MAP"] && env[@"PHONE_FLASH_PARTIAL_PREFETCH"] &&
@@ -658,9 +666,9 @@ struct Sequence {
             env[@"PHONE_LATE_GATE_FIVE_ONLY"]=@"1";
             env[@"PHONE_SPLIT_HOT_GATE"]=@"1";
             env[@"PHONE_COMPACT_HOT_GATE"]=@"1";
-#if TARGET_OS_IOS
-            if ([env[@"PHONE_PHYSICAL_SLOTS"] intValue]>64)env[@"PHONE_PHYSICAL_SLOTS"]=@"64";
             env[@"PHONE_DFLASH_REPLAY_CONV"]=@"1";
+            if ([env[@"PHONE_PHYSICAL_SLOTS"] intValue]>64)env[@"PHONE_PHYSICAL_SLOTS"]=@"64";
+#if TARGET_OS_IOS
             _automaticShortBankReuse=ram>=(11ULL<<30) && _wideQ8PrefillOptions &&
                 profileOverrides[@"PHONE_RETAIN_WEIGHTS"]==nil;
 #endif
@@ -885,6 +893,8 @@ struct Sequence {
 - (BOOL)hasConversation:(NSString *)chat {
     if(!chat.length)return NO;
     auto path=[self chatPath:chat];
+    if((_completedTurn && path==_completedChat) || (_pendingPrefix && path==_pendingChat) || (_previousTurn && path==_previousChat))
+        return YES;
     std::error_code error;
     const auto bytes=fs::file_size(path/"tokens",error);
     return !error && bytes && bytes%sizeof(llama_token)==0 &&
@@ -966,10 +976,12 @@ struct Sequence {
 - (NSDictionary *)process:(NSDictionary *)request saveSystem:(BOOL)system generate:(BOOL)generate delta:(void (^)(NSString *))emit {
     _cancelled=false;
     _shouldStop=request[@"shouldStop"];
+    NSString *cacheMode=request[@"cacheMode"];
+    const bool cold=[cacheMode isEqualToString:@"refresh"] || [cacheMode isEqualToString:@"off"];
     NSDictionary *result=nil;
     try {
         try {
-            result=[self run:request saveSystem:system generate:generate delta:emit cold:NO stage:nullptr];
+            result=[self run:request saveSystem:system generate:generate delta:emit cold:cold stage:nullptr];
         } catch(const InvalidSavedPrefix &) {
             result=[self run:request saveSystem:system generate:generate delta:emit cold:YES stage:nullptr];
         }
@@ -1035,12 +1047,14 @@ struct Sequence {
         throw std::invalid_argument("Invalid benchmark archive width");
 #endif
     if(ids.empty() || (generate && ids.size()>=limit))throw std::runtime_error("Flash context is full");
-    NSNumber *requested=request[@"max_tokens"];
+    NSNumber *requested=request[@"max_tokens"] ?: request[@"maxTokens"];
     if(generate && requested && (![requested isKindOfClass:NSNumber.class] ||
        [requested doubleValue]!=[requested longLongValue] || [requested longLongValue]<1 ||
        [requested longLongValue]>limit-int(ids.size())))
         throw std::runtime_error("Requested output exceeds the available Flash context or is invalid");
     const int budget=generate?(requested?requested.intValue:limit-int(ids.size())):0;
+    const size_t expectedReplyTokens=generate?(requested?size_t(budget):size_t(4096)):0;
+    const size_t expectedTotalTokens=std::min<size_t>(limit,ids.size()+expectedReplyTokens);
     id prefillMode=request[@"flashPrefill"] ?: _defaultQ8PrefillMode;
     if (![prefillMode isKindOfClass:NSString.class] ||
         !([prefillMode isEqualToString:@"auto"] || [prefillMode isEqualToString:@"narrow"] || [prefillMode isEqualToString:@"wide"]))
@@ -1058,7 +1072,7 @@ struct Sequence {
 #if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
     Tokens trajectory;
     int verifyWidth=0;
-    const bool noCapture=hasVision || [request[@"benchNoCapture"] boolValue];
+    const bool benchmarkNoCapture=[request[@"benchNoCapture"] boolValue];
     if (id rawTrajectory=request[@"verifyTrajectory"]; rawTrajectory) {
         id rawWidth=request[@"verifyWidth"];
         if(!generate || ![rawTrajectory isKindOfClass:NSArray.class] ||
@@ -1084,8 +1098,10 @@ struct Sequence {
         verifying=true;
     }
 #else
-    const bool noCapture=hasVision;
+    const bool benchmarkNoCapture=false;
 #endif
+    const bool cacheOff=[request[@"cacheMode"] isEqualToString:@"off"];
+    const bool noCapture=hasVision || cacheOff || benchmarkNoCapture;
     // Token-only cache keys cannot identify an image. Keep existing text prefixes intact.
     NSString *chat=hasVision?nil:request[@"conversationId"];
     cold=cold || hasVision;
@@ -1150,7 +1166,7 @@ struct Sequence {
         dest=stage->destination;
     }
     if(reused)touch(source);
-    if(!stage)[self trimCacheKeeping:std::vector<fs::path>{systemPath,dest,source}];
+    if(!stage && !cacheOff)[self trimCacheKeeping:std::vector<fs::path>{systemPath,dest,source}];
     if(!generate && reused==ids.size() && source==dest)
         return @{@"status":@"loaded",@"promptTokens":@(reused),@"promptTokensDecoded":@0,@"promptTokensReused":@(reused),@"promptEvalMillis":@0};
     if(generate && reused==ids.size())reused=0;
@@ -1163,12 +1179,16 @@ struct Sequence {
         !fs::is_regular_file(source / draftCheckpoint))
         reused = 0;
     const size_t initialReuse=reused;
+    const size_t baseLiveWindow=configuredHistoryWindow();
     bool highMemoryArchiveProfile=false, highMemoryIPhone=false;
 #if TARGET_OS_IOS
     highMemoryArchiveProfile=_wideQ8PrefillOptions &&
         NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30) && getenv("PHONE_RESIDENT64") &&
         !getenv("PHONE_FLASH_RESIDENTS");
     highMemoryIPhone=highMemoryArchiveProfile && !_ipadWidePrefill;
+#else
+    highMemoryArchiveProfile=_wideQ8PrefillOptions && highMemoryMac() &&
+        getenv("PHONE_RESIDENT64") && !getenv("PHONE_FLASH_RESIDENTS");
 #endif
     const bool explicitWide=[prefillMode isEqualToString:@"wide"];
     const bool autoPrefill=[prefillMode isEqualToString:@"auto"];
@@ -1176,7 +1196,7 @@ struct Sequence {
     double bootstrapMillis=0;
     size_t bootstrapStages=0;
     const auto layerPrefixRows=[&]{
-        return highMemoryIPhone && reused>=minLayerPrefix ?
+        return highMemoryArchiveProfile && reused>=minLayerPrefix ?
             millie_flash_prefix_live_rows(source.c_str(),reused) : -1;
     };
     int earlyArchiveRows=layerPrefixRows();
@@ -1184,10 +1204,10 @@ struct Sequence {
         return generate && !noCapture && (systemTokens.size()>prefix ||
             ([request[@"cacheTurn"] boolValue] && chat.length && turnEnd>prefix && turnEnd<ids.size()));
     };
-    const bool compactSavedTail=reused>=maxBootstrapPrefix && earlyArchiveRows>=2048 && earlyArchiveRows<=8192-4 &&
+    const bool compactSavedTail=reused>=minLayerPrefix && earlyArchiveRows>=2048 && earlyArchiveRows<=int(baseLiveWindow)-4 &&
         !needsIntermediateCheckpoint(reused);
-    if(!stage && highMemoryIPhone && (autoPrefill || explicitWide) &&
-       (reused<maxBootstrapPrefix || compactSavedTail) && ids.size()>=minLayerPrefix+minLayerPrefillTokens &&
+    if(!stage && highMemoryArchiveProfile && (autoPrefill || explicitWide) &&
+       (reused<maxBootstrapPrefix || compactSavedTail) && ids.size()>=baseLiveWindow+minLayerPrefillTokens &&
        ids.size()-reused>=minLayerPrefillTokens+4 &&
        (earlyArchiveRows<0 || earlyArchiveRows>=2048) && getenv("PHONE_HISTORY_ROW_LIST") &&
        !benchmarkArchiveWidth && !verifying && !prefillOnly
@@ -1195,8 +1215,8 @@ struct Sequence {
        && !request[@"benchCheckpointTokens"] && !request[@"benchPhysicalSlots"] && !request[@"benchLivePrefillRows"]
 #endif
        ){
-        // Use short, bounded passes until a compact archive can be reopened
-        // by the whole-layer prefill graph. Keep temporary state off the
+        // Use a single bounded pass to establish a compact archive that can be
+        // reopened by the whole-layer prefill graph. Keep temporary state off the
         // conversation's published prefix until the request has succeeded.
         const auto bootstrapStart=Clock::now();
         // Advance a larger saved live tail to the next archive boundary before
@@ -1210,7 +1230,7 @@ struct Sequence {
                     std::min(bootstrapEnd,(reused/bootstrapPrefillStep+1)*bootstrapPrefillStep);
                 const PrefillStage phase{ids,bootstrap->path,end,turnEnd,generate && !noCapture};
                 FlashRequestProfile compactProfile(false,false,false);
-                if(compactSavedTail)compactProfile.set("PHONE_HISTORY_WINDOW","2048");
+                compactProfile.set("PHONE_HISTORY_WINDOW",compactSavedTail ? "2048" : "4096");
                 NSDictionary *result=[self run:request saveSystem:system generate:NO delta:nil cold:cold stage:&phase];
                 if([result[@"completed"] isEqual:@NO])return result;
                 if([result[@"promptTokens"] unsignedLongLongValue]!=end)
@@ -1261,15 +1281,14 @@ struct Sequence {
     const bool wideQ8Prefill=!hasVision && _wideQ8PrefillOptions && (explicitWide ||
         (autoPrefill && (relativeArchive ? shortReply : uncachedTokens>=wideThreshold)));
     const int liveRowsInPrefix=earlyArchiveRows>=0 ? earlyArchiveRows :
-        (reused>=65536 || (benchmarkArchiveWidth && reused>=8192)) ?
-            millie_flash_prefix_live_rows(source.c_str(),reused) : -1;
-    const bool compactArchive=wideQ8Prefill && liveRowsInPrefix>=0 && liveRowsInPrefix<2048;
-    // The complete-layer layout pays for one sequential archive load per
-    // window. Keep it on the long iPhone profile and preserve forced checkpoint boundaries.
-    const bool intermediateCheckpoint=needsIntermediateCheckpoint(reused);
-    const bool layerArchive=(tunedLongDecode || highMemoryIPhone) && reused>=minLayerPrefix &&
+        (reused>=minLayerPrefix ? millie_flash_prefix_live_rows(source.c_str(),reused) : -1);
+    const bool prefixHasArchive=reused>0 && liveRowsInPrefix>=0 && size_t(liveRowsInPrefix)<reused;
+    const bool compactArchive=wideQ8Prefill && liveRowsInPrefix>=0 && liveRowsInPrefix<2048 &&
+        (prefixHasArchive || reused>=2048);
+    // The forward loop ends a window at each cache checkpoint.
+    const bool layerArchive=highMemoryArchiveProfile && reused>=minLayerPrefix &&
         !benchmarkArchiveWidth && wideQ8Prefill && compactArchive && !_compactExpertBanks &&
-        getenv("PHONE_HISTORY_ROW_LIST") && uncachedTokens>=minLayerPrefillTokens && !intermediateCheckpoint &&
+        getenv("PHONE_HISTORY_ROW_LIST") && uncachedTokens>=minLayerPrefillTokens &&
         !verifying && (bootstrap || tunedLongDecode || shortReply || explicitWide);
     relativeArchive |= layerArchive;
     int layerWindowRows=4096;
@@ -1280,27 +1299,30 @@ struct Sequence {
         layerWindowRows=rows;
     }
 #endif
+    bool widerIPadArchive=false;
+#if TARGET_OS_IOS
+    widerIPadArchive=highMemoryArchiveProfile && _ipadWidePrefill && uncachedTokens>=minLayerPrefillTokens;
+#endif
     const int archivePrefillWidth=layerArchive ? layerWindowRows : benchmarkArchiveWidth ? benchmarkArchiveWidth : relativeArchive ?
         (uncachedTokens<=192 ? 192 : uncachedTokens<512 ? 256 : uncachedTokens<1024 ? 512 : 1024) :
-        compactArchive ? (TARGET_OS_IOS?1024:512) : highMemoryMac() ? 512 : reused>=65536 ? 256 : 64;
+        compactArchive ? (TARGET_OS_IOS?1024:512) : highMemoryMac() ? 512 : (reused>=65536 || widerIPadArchive) ? 256 : 64;
     // A high-memory Mac still takes the wide path for a 64-row suffix and
     // submits the rest of a larger one in batches of up to 512 rows.
     const int minArchiveRows=layerArchive ? 2048 : relativeArchive ? std::max(64,archivePrefillWidth-63) :
         highMemoryMac() && !compactArchive && !benchmarkArchiveWidth ? 64 : archivePrefillWidth;
-    const bool wideArchive=wideQ8Prefill && !_compactExpertBanks && ids.size()>=8192+minArchiveRows &&
-        ids.size()-std::max(reused,size_t(8192))>=minArchiveRows;
+    const size_t archiveStart=prefixHasArchive ? reused : baseLiveWindow;
+    const bool wideArchive=wideQ8Prefill && !_compactExpertBanks && ids.size()>=archiveStart+minArchiveRows &&
+        ids.size()-std::max(reused,archiveStart)>=minArchiveRows;
     const bool tunedArchive=benchmarkArchiveWidth && wideArchive && compactArchive;
+    const bool clampPrefillSlots=!layerArchive && (!generate || prefillOnly);
     FlashRequestProfile profile((_bf16Prefill || wideArchive) && (ids.size()>=65536 || tunedArchive),
-        wideArchive,wideArchive && compactArchive);
+        wideArchive,wideArchive && compactArchive,clampPrefillSlots);
     if(tunedArchive && benchmarkArchiveWidth>=512)profile.set("PHONE_PHYSICAL_SLOTS","32");
     if (wideQ8Prefill) {
         for (NSString *key in _wideQ8PrefillOptions) {
-#if !TARGET_OS_IOS
-            // The high-memory Mac comparison covered the live attention path.
-            if (ids.size()>8192 && ([key isEqualToString:@"PHONE_WIDE_DENSE_F16"] ||
+            if ((prefixHasArchive || ids.size()>baseLiveWindow) && ([key isEqualToString:@"PHONE_WIDE_DENSE_F16"] ||
                     [key isEqualToString:@"PHONE_WIDE_DENSE_ATTN"] ||
                     [key isEqualToString:@"PHONE_WIDE_PLE_PREFETCH"]))continue;
-#endif
             profile.set(key.UTF8String,[_wideQ8PrefillOptions[key] UTF8String]);
         }
         if (!_customPhysicalSlots) {
@@ -1308,31 +1330,36 @@ struct Sequence {
 #if TARGET_OS_IOS
             if (slots && atoi(slots)>64)profile.set("PHONE_PHYSICAL_SLOTS","64");
 #else
-            if (slots && atoi(slots)>48 && NSProcessInfo.processInfo.physicalMemory<=(24ULL<<30))
+            if (slots && atoi(slots)>48 && NSProcessInfo.processInfo.physicalMemory<(24ULL<<30))
                 profile.set("PHONE_PHYSICAL_SLOTS","48");
 #endif
         }
     }
-    const bool boundedLivePrefill=highMemoryIPhone && wideQ8Prefill && reused<8192 &&
-        (stage || (autoPrefill && uncachedTokens>=2048));
+    const size_t activeLiveWindow=configuredHistoryWindow();
+    const bool archiveWillBeUsed=prefixHasArchive || (expectedTotalTokens>activeLiveWindow);
+    const bool boundedLivePrefill=highMemoryArchiveProfile && !highMemoryMac() && wideQ8Prefill &&
+        !prefixHasArchive && reused<activeLiveWindow && (stage || (autoPrefill && uncachedTokens>=2048));
 #if TARGET_OS_IOS
     constexpr uint64_t highBankHeadroom=5'500'000'000ULL;
-    if((stage || boundedLivePrefill) && !_customPhysicalSlots){
-        const int capacity=stage || wideArchive || ids.size()>4096 ? 40 :
-            (os_proc_available_memory()>=highBankHeadroom ? 56 : 48);
+    constexpr uint64_t fullBankHeadroom=7'200'000'000ULL;
+    const uint64_t iosRam=NSProcessInfo.processInfo.physicalMemory;
+    const uint64_t availMem=os_proc_available_memory();
+    const bool highMemIPad=_ipadWidePrefill && iosRam>=(15ULL<<30) && availMem>=fullBankHeadroom;
+    if((stage || boundedLivePrefill) && !_customPhysicalSlots && !highMemIPad){
+        const int capacity=(stage && !generate) || (!layerArchive && wideArchive && !generate) ? 40 :
+            (availMem>=highBankHeadroom && !archiveWillBeUsed ? 56 : 48);
         const char *slots=getenv("PHONE_PHYSICAL_SLOTS");
         if(!slots || atoi(slots)>capacity)
             profile.set("PHONE_PHYSICAL_SLOTS",std::to_string(capacity).c_str());
     }
     const bool shortDraft=_allowLargeShortBanks && _hasCompletedReply && generate && hasDraft && !forcePlainDecode &&
         [request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue]==0 && ids.size()+size_t(budget)<=512;
-    if((highMemoryIPhone || tunedLongDecode) && !_customPhysicalSlots && !stage && !boundedLivePrefill &&
-       !benchmarkArchiveWidth && !shortDraft &&
-       (!wideArchive || (tunedLongDecode && archivePrefillWidth<=256))) {
-        // Restore and scalar decode also allocate expert banks, even when the
-        // prompt suffix stays narrow. Use the smaller bank for the first
-        // reply while Metal and the draft model initialize their workspaces.
-        profile.set("PHONE_PHYSICAL_SLOTS",os_proc_available_memory()>=highBankHeadroom ? "56" : "48");
+    if((highMemoryArchiveProfile || tunedLongDecode) && !highMemIPad && !_customPhysicalSlots &&
+       !stage && !boundedLivePrefill && !benchmarkArchiveWidth && !shortDraft) {
+        // Keep 56 physical expert slots whenever iOS reports >= 5.5 GB available headroom,
+        // stepping down to 48 automatically under higher system memory pressure.
+        const int targetSlots=(availMem>=highBankHeadroom && (!wideArchive || layerArchive)) ? 56 : 48;
+        profile.set("PHONE_PHYSICAL_SLOTS",std::to_string(targetSlots).c_str());
     }
 #endif
 #if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
@@ -1408,6 +1435,9 @@ struct Sequence {
         prefillWithoutBanks.emplace(false,false,false);
         prefillWithoutBanks->clear("PHONE_GPU_BANK");
         prefillWithoutBanks->clear("PHONE_MILLIE_ADMISSION");
+        // A checkpoint can leave a short tail. Keep routing active in every
+        // layer until prefill finishes and the decode expert banks are seeded.
+        prefillWithoutBanks->clear("PHONE_FLASH_PIPE");
     }
     if(!profile.previous.empty() || prefillWithoutBanks)ggml_metal_env_reset();
     const auto contextStart=Clock::now();
@@ -1421,8 +1451,8 @@ struct Sequence {
 #if TARGET_OS_IOS
     // Avoid splitting a live suffix that fits in one larger batch. Keep its
     // workspace bounded when there is also a streamed archive or less headroom.
-    if (wideQ8Prefill && !wideArchive && !boundedLivePrefill && ids.size()<=8192 && uncachedTokens>size_t(liveBatchLimit) &&
-            (uncachedTokens<=2048 || _ipadWidePrefill) &&
+    if (wideQ8Prefill && !wideArchive && !boundedLivePrefill && !prefixHasArchive && ids.size()<=activeLiveWindow &&
+            uncachedTokens>size_t(liveBatchLimit) && (uncachedTokens<=2048 || _ipadWidePrefill) &&
             NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30) && os_proc_available_memory()>=5'500'000'000ULL) {
         liveBatchLimit=2048;
     }
@@ -1433,17 +1463,19 @@ struct Sequence {
         liveBatchLimit=std::clamp(rows.intValue,512,2048);
     }
 #endif
-    const size_t liveRows=reused<8192?std::min<size_t>(8192-reused,liveBatchLimit):0;
+    const size_t requiredLive=liveRowsInPrefix>0 ? size_t(liveRowsInPrefix)+64 : 0;
+    const size_t liveContextCap=std::max(prefixHasArchive ? activeLiveWindow : baseLiveWindow, requiredLive);
+    const size_t liveRows=!prefixHasArchive && reused<liveContextCap?std::min<size_t>(liveContextCap-reused,liveBatchLimit):0;
     const size_t archiveRows=wideArchive?archivePrefillWidth:ids.size()>65536?32:4;
     const bool widePrefill=_bf16Prefill || wideQ8Prefill;
     const auto prefillWidth=uint32_t(std::clamp<size_t>(ids.size()-reused,5,std::max({size_t(5),liveRows,archiveRows})));
-    cp.n_ctx=8256;cp.n_batch=widePrefill?prefillWidth:64;cp.n_ubatch=widePrefill?prefillWidth:5;cp.n_threads=4;cp.n_threads_batch=_prefillThreads;
-    if (wideArchive)cp.n_ctx=(compactArchive?2048:8192)+archivePrefillWidth+64;
-    if(_compactExpertBanks || rollback){
-        // The archive takes over at 8192. A shorter bounded request needs only
+    cp.n_ctx=uint32_t(liveContextCap+96);cp.n_batch=widePrefill?prefillWidth:64;cp.n_ubatch=widePrefill?prefillWidth:5;cp.n_threads=4;cp.n_threads_batch=_prefillThreads;
+    if (wideArchive)cp.n_ctx=uint32_t((compactArchive?std::max<int>(2048,liveRowsInPrefix):int(liveContextCap))+archivePrefillWidth+64);
+    if((_compactExpertBanks || rollback) && !prefixHasArchive){
+        // The archive takes over at liveContextCap. A shorter bounded request needs only
         // its live tokens and one batch of padding in the KV allocation.
-        const size_t liveTokens=ids.size()+std::max(size_t(budget),trajectorySize)+cp.n_ubatch+(rollback?8:0);
-        if(liveTokens<8192)cp.n_ctx=uint32_t((liveTokens+255)/256*256);
+        const size_t liveTokens=std::max<size_t>(requiredLive,ids.size()+std::max(size_t(budget),trajectorySize)+cp.n_ubatch+(rollback?8:0));
+        if(liveTokens<liveContextCap)cp.n_ctx=uint32_t((liveTokens+255)/256*256);
     }
     cp.n_rs_seq=rollback?5:0;
     cp.n_outputs_max=cp.n_outputs_max_per_seq=rollback?5:1;
@@ -1508,7 +1540,7 @@ struct Sequence {
         void finish() { if(active){millie_flash_cancel_ple();active=false;} }
         ~PLEPrefetch(){finish();}
     } plePrefetch;
-    const int liveEnd=std::min<int>(8192,ids.size());
+    const int liveEnd=prefixHasArchive ? pos : std::min<int>(int(activeLiveWindow),int(ids.size()));
     if(wideQ8Prefill && getenv("PHONE_WIDE_PLE_PREFETCH") && liveEnd-pos>8){
         plePrefetch.active=true;
         millie_flash_prefetch_ple(_model,ids.data(),liveEnd,pos);
@@ -1541,17 +1573,17 @@ struct Sequence {
         const bool wideBatch=wideArchive && int(ids.size())-pos>=minArchiveRows;
         const int archiveWidth=wideBatch ? archivePrefillWidth : widePrefill && pos>=65536 ? 32 : 4;
         const int archiveCount=relativeArchive && wideBatch ? archiveWidth-pos%4 : archiveWidth-pos%archiveWidth;
-        const int count=widePrefill && pos<8192?std::min(liveBatchLimit,8192-pos):archiveCount;
-        int end=std::min(pos+count,int(ids.size()));
+        const int count=widePrefill && !prefixHasArchive && pos<int(activeLiveWindow)?std::min(liveBatchLimit,int(activeLiveWindow)-pos):archiveCount;
+        const auto next=captures.upper_bound(pos);
+        const int boundary=next==captures.end() ? int(ids.size()) : next->first;
+        int end=std::min(pos+count,boundary);
         if(layerArchive){
-            const int left=int(ids.size())-pos;
+            const int left=boundary-pos;
             // Split the last two windows evenly when a full-width window
-            // would leave fewer than 2,048 tokens to share the final layer load.
+            // would leave a small batch before the next cache checkpoint.
             if(left>archivePrefillWidth && left<archivePrefillWidth+minArchiveRows)
                 end=((pos+left/2)/4)*4;
         }
-        auto next=captures.upper_bound(pos);
-        if(next!=captures.end())end=std::min(end,next->first);
         if(end-pos>4 && end-pos<=8)end=pos+4;
         // A short suffix can otherwise need four rows of winners in the smaller bank.
         if (_compactExpertBanks && end-pos<=8) end=pos+1;
@@ -1566,8 +1598,8 @@ struct Sequence {
             requestLogits=generate && !prefillOnly && end==int(ids.size());
             sequence.step(ids.data()+pos,pos,end-pos,requestLogits);
         }
-        const bool archivedBoundary=end>=8192 && (layerArchive || end%archiveWidth==0);
-        const bool completeBlock=turnEnd>=8192 ? archivedBoundary : (end-pos==count && count>8);
+        const bool archivedBoundary=(prefixHasArchive || end>=int(activeLiveWindow)) && (layerArchive || end%archiveWidth==0);
+        const bool completeBlock=(prefixHasArchive || turnEnd>=activeLiveWindow) ? archivedBoundary : (end-pos==count && count>8);
         pos=end;
         // Cache the last complete input batch. The next turn can resume at the
         // same batch boundary, including when its assistant text was edited.
@@ -1648,14 +1680,16 @@ struct Sequence {
                  @"prefillPhases":prefillPhases,@"prefillBatchRows":@(cp.n_ubatch),@"prefillReadBytes":@(prefillRead)};
     }
     if(!generate){
-        if(pos!=int(reused) && !captures.count(pos) && !millie_flash_save_prefix(sequence.ctx,ids.data(),pos))
-            throw std::runtime_error("Could not save Flash prefix");
-        snapshotDraft(work.path,ids);
-        work.publish(dest,ids);
+        if(stage || !cacheOff){
+            if(pos!=int(reused) && !captures.count(pos) && !millie_flash_save_prefix(sequence.ctx,ids.data(),pos))
+                throw std::runtime_error("Could not save Flash prefix");
+            snapshotDraft(work.path,ids);
+            work.publish(dest,ids);
+            if(dest==_pendingChat)_pendingPrefix.reset();
+            if(dest==_completedChat)_completedTurn.reset();
+        }
         sequence.complete=true;
-        if(dest==_pendingChat)_pendingPrefix.reset();
-        if(dest==_completedChat)_completedTurn.reset();
-        return @{@"status":@"saved",@"promptTokens":@(pos),@"promptTokensDecoded":@(pos-initialReuse),
+        return @{@"status":stage || !cacheOff ? @"saved" : @"prepared",@"promptTokens":@(pos),@"promptTokensDecoded":@(pos-initialReuse),
                  @"promptTokensReused":@(initialReuse),@"promptEvalMillis":@(millis),
                  @"prefillPhases":prefillPhases,@"prefillBatchRows":@(cp.n_ubatch),@"prefillReadBytes":@(prefillRead)};
     }
@@ -1670,12 +1704,22 @@ struct Sequence {
         }
     }
     millie2::flash::Sampling sampling;
-    if(NSNumber *value=request[@"temperature"])sampling.temperature=value.floatValue;
-    if(NSNumber *value=request[@"top_k"])sampling.topK=value.intValue;
-    if(NSNumber *value=request[@"top_p"])sampling.topP=value.floatValue;
-    if(NSNumber *value=request[@"min_p"])sampling.minP=value.floatValue;
-    if(NSNumber *value=request[@"presence_penalty"])sampling.presencePenalty=value.floatValue;
-    if(NSNumber *value=request[@"seed"])sampling.seed=value.unsignedIntValue;
+    NSDictionary *settingsDict=[request[@"settings"] isKindOfClass:NSDictionary.class]?request[@"settings"]:nil;
+    auto pickSetting=[&](NSString *snake,NSString *camel)->id{
+        return request[snake] ?: (camel ? request[camel] : nil) ?: settingsDict[snake] ?: (camel ? settingsDict[camel] : nil);
+    };
+    if(id value=pickSetting(@"temperature",nil); [value isKindOfClass:NSNumber.class])sampling.temperature=[value floatValue];
+    if(id value=pickSetting(@"top_k",@"topK")){
+        if([value isKindOfClass:NSString.class] && [value isEqualToString:@"off"])sampling.topK=0;
+        else if([value isKindOfClass:NSNumber.class])sampling.topK=[value intValue];
+    }
+    if(id value=pickSetting(@"top_p",@"topP")){
+        if([value isKindOfClass:NSString.class] && [value isEqualToString:@"off"])sampling.topP=1.0f;
+        else if([value isKindOfClass:NSNumber.class])sampling.topP=[value floatValue];
+    }
+    if(id value=pickSetting(@"min_p",@"minP"); [value isKindOfClass:NSNumber.class])sampling.minP=[value floatValue];
+    if(id value=pickSetting(@"presence_penalty",@"presencePenalty"); [value isKindOfClass:NSNumber.class])sampling.presencePenalty=[value floatValue];
+    if(id value=pickSetting(@"seed",nil); [value isKindOfClass:NSNumber.class])sampling.seed=[value unsignedIntValue];
     millie2::flash::addSampling(sampler.get(),vocab,sampling);
     struct DecodePhase {
         std::optional<std::string> previousRank;
@@ -1691,19 +1735,29 @@ struct Sequence {
         }
     } decodePhase;
     FlashRequestProfile decodeProfile(false,false,false);
-    bool batchRba=tunedLongDecode && speculative && getenv("PHONE_PAPER_RBA");
+    const bool archiveDecode=archiveWillBeUsed;
+    bool batchRba=archiveDecode && speculative && getenv("PHONE_PAPER_RBA")!=nullptr;
 #if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
     if(NSNumber *requested=request[@"benchBatchRBA"])batchRba=[requested boolValue] && (verifying || speculative);
     if([request[@"benchTiledRBA"] boolValue])decodeProfile.set("PHONE_RBA_TILE_ADMIT","1");
 #endif
-    bool rawArchiveDecode=tunedLongDecode;
+    bool rawArchiveDecode=archiveDecode;
 #if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
     rawArchiveDecode |= highMemoryArchiveProfile && reused>=65536 &&
         [request[@"benchUseArchiveDecode"] boolValue];
 #endif
-    if(rawArchiveDecode)decodeProfile.set("PHONE_RBA_TILE_ADMIT","1");
+    if(rawArchiveDecode){
+        decodeProfile.set("PHONE_RBA_TILE_ADMIT","1");
+        if(!speculative && !verifying && getenv("PHONE_PAPER_RBA") &&
+           getenv("PHONE_RBA_DEVICE_RERANK") && getenv("PHONE_RBA_RECORD_BANK") &&
+           getenv("PHONE_HISTORY_ROW_LIST") && !getenv("PHONE_STABLE_ARCHIVE_BANK")){
+            decodeProfile.set("PHONE_RBA_DIRECT_VIEW","1");
+            decodeProfile.set("PHONE_RBA_FLAT_ROWS","1");
+            decodeProfile.set("PHONE_RBA_LIST_MASK","1");
+        }
+    }
     const bool prefetchExperts=rawArchiveDecode && !speculative && !verifying && physicalSlots &&
-        atoi(physicalSlots)==56 && !getenv("PHONE_FLASH_ACTIVE_RANK");
+        atoi(physicalSlots)<64 && !getenv("PHONE_FLASH_ACTIVE_RANK");
     if(prefetchExperts){
         // Keep the full logical expert set and bias slot eviction toward recent forecasts.
         decodeProfile.set("PHONE_FLASH_ACTIVE_RANK","16");
@@ -1711,20 +1765,26 @@ struct Sequence {
         if(!getenv("PHONE_NATIVE_SELECTOR_ROUND"))decodeProfile.set("PHONE_NATIVE_SELECTOR_ROUND","1");
     }
 
-    const bool groupedVerification=tunedLongDecode && batchRba &&
-        !getenv("PHONE_HISTORY_SELECTED_CACHE");
+    const bool groupedVerification=batchRba && !getenv("PHONE_HISTORY_SELECTED_CACHE");
+    if(groupedVerification){
+        decodeProfile.set("PHONE_BATCH_RBA_GROUPED_KV","1");
+        int width=depth+1;
+#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
+        if(verifying)width=verifyWidth;
+#endif
+        if(width>=5)decodeProfile.set("PHONE_BATCH_RBA_WIDTH_FIVE","1");
+        if(!getenv("PHONE_STABLE_ARCHIVE_RECORDS")){
+            const char *rbaBlocksEnv=getenv("PHONE_RBA_BLOCKS");
+            const int rbaCapBlocks=rbaBlocksEnv && atoi(rbaBlocksEnv)>0 ? std::clamp(atoi(rbaBlocksEnv),512,65536) : 16384;
+            const size_t maxReqBlocks=(expectedTotalTokens+255)/4;
+            const int bankRecords=int(std::min<size_t>(rbaCapBlocks,std::max<size_t>(2048,maxReqBlocks))+640);
+            decodeProfile.set("PHONE_STABLE_ARCHIVE_RECORDS",std::to_string(bankRecords).c_str());
+        }
+    }
     if((prefetchExperts || groupedVerification) && getenv("PHONE_RBA_COALESCED_READS") &&
         getenv("PHONE_HISTORY_UNCACHED_RECORDS")){
         if(phone_history_enable_buffered_reads()){
             if(!getenv("PHONE_RBA_READ_WORKERS"))decodeProfile.set("PHONE_RBA_READ_WORKERS","8");
-            if(groupedVerification){
-                decodeProfile.set("PHONE_BATCH_RBA_GROUPED_KV","1");
-                int width=depth+1;
-#if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
-                if(verifying)width=verifyWidth;
-#endif
-                if(width>=5)decodeProfile.set("PHONE_BATCH_RBA_WIDTH_FIVE","1");
-            }
             if(prefetchExperts && !getenv("PHONE_STABLE_ARCHIVE_BANK") && !getenv("PHONE_HISTORY_SELECTED_CACHE")){
                 decodeProfile.set("PHONE_STABLE_ARCHIVE_BANK","1");
                 if(!getenv("PHONE_STABLE_ARCHIVE_RECORDS"))decodeProfile.set("PHONE_STABLE_ARCHIVE_RECORDS","1024");
@@ -1738,7 +1798,7 @@ struct Sequence {
         decodeProfile.set("MILLIE_MTP_BATCH_RBA_GPU_MOMENTS","1");
         decodeProfile.set("PHONE_INTERLEAVED_ARCHIVE_PREFILL","1");
         decodeProfile.clear("PHONE_PARTIAL_ARCHIVE_GPU_COPY");
-    } else if(wideQ8Prefill && speculative && !tunedLongDecode && getenv("PHONE_DFLASH_REPLAY_CONV")) {
+    } else if(wideQ8Prefill && speculative && !archiveDecode && getenv("PHONE_DFLASH_REPLAY_CONV")) {
         decodeProfile.set("PHONE_PARTIAL_ARCHIVE_GPU_COPY","1");
     }
     if(!decodeProfile.previous.empty())ggml_metal_env_reset();
@@ -1844,7 +1904,7 @@ struct Sequence {
     void (^progress)(int,int,BOOL)=request[@"reasoningProgress"];
     // The server keeps its input checkpoint for retries. A follow-up can also
     // resume the completed assistant turn held by this session.
-    const bool retainReply=_bf16Prefill && chat.length && thinkingBudget<=0;
+    const bool retainReply=!noCapture && chat.length && thinkingBudget<=0;
     NSMutableString *replyText=retainReply ? [NSMutableString string] : nil;
     Tokens evaluatedReply;
     std::string pending;

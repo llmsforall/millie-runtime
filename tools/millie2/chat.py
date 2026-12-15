@@ -249,10 +249,18 @@ def main():
         parser.error("--mmproj requires a Flash-family model.")
     if system == "Darwin" and args.expert_bias is None:
         args.expert_bias = 1.5
+    model_dir = args.model_dir.resolve()
+    variants = [name for name in ("Q3", "Ternary") if (model_dir / f"Millie-2-{name}.gguf").is_file()]
+    if len(variants) != 1:
+        parser.error("Select a release directory containing one Millie-2-Q3.gguf or Millie-2-Ternary.gguf.")
+    variant = variants[0]
     profile = []
     if args.attention == "streamed":
-        resident = args.resident_tokens if args.resident_tokens is not None else 4096
-        bias = args.bias_std if args.bias_std is not None else 2
+        high_kv_tier = variant == "Ternary" or (args.gpu_budget_mib is not None and args.gpu_budget_mib >= 16384)
+        default_resident = 65536 if high_kv_tier else 16384
+        default_bias = 0.5 if high_kv_tier else 1.0
+        resident = args.resident_tokens if args.resident_tokens is not None else default_resident
+        bias = args.bias_std if args.bias_std is not None else default_bias
         if system != "Darwin":
             if args.kv != "host":
                 parser.error("Streamed attention needs --kv host for cold K/V.")
@@ -261,11 +269,6 @@ def main():
         profile = [resident, bias]
     elif args.resident_tokens is not None or args.bias_std is not None:
         parser.error("A KV profile requires --attention streamed.")
-    model_dir = args.model_dir.resolve()
-    variants = [name for name in ("Q3", "Ternary") if (model_dir / f"Millie-2-{name}.gguf").is_file()]
-    if len(variants) != 1:
-        parser.error("Select a release directory containing one Millie-2-Q3.gguf or Millie-2-Ternary.gguf.")
-    variant = variants[0]
     weights = model_dir / f"Millie-2-{variant}.gguf"
     share = args.runtime_dir.resolve() / "share"
     assets = share / "millie2"

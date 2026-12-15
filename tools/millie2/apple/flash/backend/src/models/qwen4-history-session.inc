@@ -48,7 +48,7 @@ static int restore_session(llama_context *ctx,const char *directory,const llama_
         for(auto &layer:layers){
             int info[2];
             if(fread(info,sizeof(int),2,raw)!=2 || info[0]<-1 || info[0]>=meta.end ||
-               info[1]<0 || info[1]>16384 || ((info[0]<0)!=(info[1]==0)) ||
+               info[1]<0 || info[1]>65536 || ((info[0]<0)!=(info[1]==0)) ||
                (info[1] && !layer.k))
                 throw std::runtime_error("Invalid archived attention checkpoint");
             auto &saved=layer.saved_rba;

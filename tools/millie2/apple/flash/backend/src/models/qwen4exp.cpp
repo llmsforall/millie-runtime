@@ -1448,13 +1448,13 @@ static int phone_history_logical_end(const llama_ubatch &batch){
 }
 static bool phone_use_rba(const llama_ubatch &batch){
     return getenv("PHONE_PAPER_RBA") && getenv("PHONE_GENERATING_RBA") && flash_history::pools &&
-           batch.pos && batch.n_tokens==1 && phone_history_logical_end(batch)>65536;
+           batch.pos && batch.n_tokens==1 && phone_history_logical_end(batch)>2048;
 }
 static bool phone_use_batch_rba(const llama_ubatch &batch){
     return getenv("PHONE_PAPER_RBA") && getenv("PHONE_GENERATING_RBA") &&
            (getenv("PHONE_BATCH_RBA") || getenv("MILLIE_MAC_MTP_BATCH_RBA_ACTIVE")) && flash_history::pools &&
            batch.pos && batch.n_tokens>1 && batch.n_tokens<=5 &&
-           phone_history_logical_end(batch)>65536;
+           phone_history_logical_end(batch)>2048;
 }
 static int phone_absolute_kv(const llama_ubatch &batch){
     if(!getenv("PHONE_HISTORY_EXACT") || !batch.pos || !flash_history::pools)return 0;
@@ -1689,7 +1689,7 @@ static ggml_tensor *flash_archive_scores(ggml_context *ctx,ggml_tensor *q,ggml_t
     const bool appendLive=!plan && live;
     ggml_tensor *inputs[]={q,index,appendLive?live:plan,appendLive?nullptr:live};
     auto metal=[](ggml_tensor*,int,int,void*){GGML_ABORT("packed archive index requires Metal");};
-    const int64_t columns=plan?16385:index->ne[2]+(appendLive?live->ne[0]:0);
+    const int64_t columns=plan?(flash_history::rba_capacity_blocks()+1):index->ne[2]+(appendLive?live->ne[0]:0);
     auto *score=ggml_custom_4d(ctx,GGML_TYPE_F32,columns,q->ne[2],1,1,inputs,plan?4:appendLive?3:2,metal,1,nullptr);
     score->op_params[8]=appendLive;
     score->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424938;
@@ -1742,8 +1742,9 @@ void llama_model_qwen4exp::graph::begin_rba(const llama_memory_hybrid_idx_contex
                 sums=sums?ggml_concat(ctx0,sums,pair,1):pair;
             }
         }
+        const int plan_width=flash_history::rba_capacity_blocks()+3;
         ggml_tensor *sources[]={all,position,unbiased,sums};
-        auto *plan=ggml_custom_4d(ctx0,GGML_TYPE_I32,16387,queries,1,1,sources,sums?4:3,flash_history::rba_batch_admit,1,&hist);
+        auto *plan=ggml_custom_4d(ctx0,GGML_TYPE_I32,plan_width,queries,1,1,sources,sums?4:3,flash_history::rba_batch_admit,1,&hist);
         // Run the host admission inside the metal archive pipeline so
         // inter-layer expert forecasts stay in the same scheduled graph.
         plan->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424134;
@@ -1762,11 +1763,13 @@ void llama_model_qwen4exp::graph::begin_rba(const llama_memory_hybrid_idx_contex
         auto *sums=ggml_sum_rows(ctx0,moments);
         ggml_tensor *bias_args[]={all,sums,flash_history::rba_mask(hist),position};
         auto *adjusted=ggml_custom_4d(ctx0,GGML_TYPE_F32,all->ne[0],1,1,1,bias_args,4,metal,1,nullptr);
+        const float rba_bias=flash_history::rba_bias_sigma();
+        memcpy(&adjusted->op_params[0],&rba_bias,sizeof(float));
         adjusted->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424253;
         nominations=flash_top_blocks(ctx0,adjusted,512,true,getenv("PHONE_RBA_TILE_ADMIT")!=nullptr);
     }
     ggml_tensor *args[]={all,position,nominations};
-    const int result_size=getenv("PHONE_RBA_CANDIDATES")?16387:1;
+    const int result_size=getenv("PHONE_RBA_CANDIDATES")?(flash_history::rba_capacity_blocks()+3):1;
     auto *admit=ggml_custom_4d(ctx0,GGML_TYPE_I32,result_size,1,1,1,args,nominations?3:2,flash_history::rba_admit,1,&hist);
     admit->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424131;
     rba_admission[il]=admit;
@@ -2000,16 +2003,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             ggml_tensor *key_args[]={candidate_ids,index,pooled};
             auto fallback=[](ggml_tensor *,int,int,void *){GGML_ABORT("RBA candidate keys require Metal");};
             ggml_tensor *candidate_scores=nullptr;
+            const int score_width=flash_history::rba_capacity_blocks()+1;
             if(index->type==GGML_TYPE_I8){
                 candidate_scores=flash_archive_scores(ctx0,q,index,weights,nullptr,candidate_ids,score);
             }else if(getenv("PHONE_RBA_FUSED_RANK")){
                 ggml_tensor *inputs[]={candidate_ids,index,pooled,q,weights};
-                candidate_scores=ggml_custom_4d(ctx0,GGML_TYPE_F32,16385,1,1,1,inputs,5,fallback,1,nullptr);
+                candidate_scores=ggml_custom_4d(ctx0,GGML_TYPE_F32,score_width,1,1,1,inputs,5,fallback,1,nullptr);
                 candidate_scores->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424653;
             }else{
-            auto *keys=ggml_custom_4d(ctx0,GGML_TYPE_F16,128,1,16385,1,key_args,3,fallback,1,nullptr);
+            auto *keys=ggml_custom_4d(ctx0,GGML_TYPE_F16,128,1,score_width,1,key_args,3,fallback,1,nullptr);
             keys->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424b56;
-            auto *zero=ggml_fill(ctx0,ggml_new_tensor_2d(ctx0,GGML_TYPE_F16,16385,1),0);
+            auto *zero=ggml_fill(ctx0,ggml_new_tensor_2d(ctx0,GGML_TYPE_F16,score_width,1),0);
             candidate_scores=ggml_lightning_indexer(ctx0,q,keys,weights,zero);
             ggml_set_name(candidate_scores,"flash_archive_index");
             }
@@ -2307,7 +2311,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const int list_stride=listed?(max_visible+31)/32*32:0;
         if(pools->paper_rba && getenv("PHONE_RBA_DIRECT_VIEW") && listed && q->ne[2]==1){
             GGML_ASSERT(getenv("PHONE_RBA_DEVICE_RERANK") && getenv("PHONE_RBA_RECORD_BANK") && k->type==GGML_TYPE_Q8_0);
-            constexpr int rows=flash_history::resident_view_rows;
+            const int rows=flash_history::resident_view_rows();
             auto *bank=flash_history::rba_device_bank(archive,features);
             auto *side=ggml_custom_4d(ctx0,GGML_TYPE_F16,rows+2*list_stride,1,1,1,sources,6,flash_history::gather,1,&archive);
             side->op_params[8]=rows;side->op_params[9]=-1;side->op_params[10]=list_stride;
@@ -2339,9 +2343,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                           (k->type==GGML_TYPE_F16 || k->type==GGML_TYPE_Q8_0);
         if(stable){
             // Adaptive verification keeps the same slots as its width changes.
-            cells=prefill_bank?(grouped_verification && grouped_width==5?10496:8448):2304;
-            if(!prefill_bank && getenv("PHONE_STABLE_ARCHIVE_RECORDS"))
-                cells=4*atoi(getenv("PHONE_STABLE_ARCHIVE_RECORDS"));
+            // Size the persistent decode bank to hold the configured RBA resident set.
+            const int min_cells=prefill_bank?(grouped_verification && grouped_width==5?10496:8448):2304;
+            cells=min_cells;
+            if(const char *records=getenv("PHONE_STABLE_ARCHIVE_RECORDS")){
+                cells=std::max(min_cells,4*atoi(records));
+            }else if(grouped_verification){
+                cells=std::max(min_cells,4*flash_history::rba_capacity_blocks()+2560);
+            }
             absolute=false;
         }
         const bool interleaved_bank=stable && prefill_bank && k->type==GGML_TYPE_Q8_0 &&
@@ -2361,7 +2370,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const size_t kv_stride=ggml_row_size(k->type,features);
         const int64_t storage_rows=shared?data_rows+(2*sidecar_halves+kv_stride-1)/kv_stride:cells;
         if(k->type==GGML_TYPE_Q8_0)GGML_ASSERT(shared && !gpu_unpack && v->type==k->type &&
-            (!interleaved || ((q->ne[2]>1 || interleaved_bank) && getenv("PHONE_HISTORY_METAL_IO") &&
+            (!interleaved || ((q->ne[2]>1 || interleaved_bank) && (interleaved_bank || getenv("PHONE_HISTORY_METAL_IO")) &&
                 !getenv("PHONE_GROUP_ARCHIVE_PREFILL"))));
         auto *packed=stable
             ?ggml_custom_inplace(ctx0,flash_history::decode_rows(archive,features,storage_rows),sources,6,
@@ -2377,8 +2386,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
            max_visible<=4096 && getenv("PHONE_ARCHIVE_SPARSE_PADDING")){
             packed->op_params[12]=atoi(getenv("PHONE_ARCHIVE_SPARSE_PADDING"));
         }
-        if(listed && !absolute && k->type==GGML_TYPE_Q8_0 && k->ne[0]==256 && v->ne[0]==256 &&
-           max_visible<=4096 && getenv("PHONE_ARCHIVE_LIST_MASK"))packed->op_params[12]=3;
+        if(listed && !absolute && !(gpu_unpack || gpu_copy) && k->type==GGML_TYPE_Q8_0 &&
+           k->ne[0]==256 && v->ne[0]==256 && max_visible<=4096 && getenv("PHONE_ARCHIVE_LIST_MASK"))
+            packed->op_params[12]=3;
         packed->op_params[GGML_MAX_OP_PARAMS/4-1]=0x51414852;
         if(gpu_unpack || gpu_copy){
             const int flags=2*cells*packed->nb[1]+flag_offset;

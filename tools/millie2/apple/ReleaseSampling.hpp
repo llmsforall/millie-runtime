@@ -16,7 +16,9 @@ struct ReleaseSampler : ReleaseSamplerCore<nm::J> {
  ReleaseSampler(const nm::J&policy,uint32_t seed,std::optional<RequestSampling> sampling={}):ReleaseSamplerCore<nm::J>(policy,seed),requested(sampling){}
  int next(const nm::A&logits){
   auto values=nm::mx::contiguous(nm::fp(logits));nm::mx::eval(values);
-  if(!requested)return draw(values.data<float>(),values.size());
+  const bool defaultPolicy=!requested || (requested->temperature==1.0 && requested->topP==0.95 &&
+   requested->minP==0.0 && requested->presencePenalty==0.0 && requested->topK==20);
+  if(defaultPolicy)return draw(values.data<float>(),values.size());
   int token=drawRequested(values.data<float>(),values.size());
   // 64 is llama.cpp's default window (repeat_last_n) for the presence penalty.
   recent.push_back(token);if(recent.size()>64)recent.pop_front();

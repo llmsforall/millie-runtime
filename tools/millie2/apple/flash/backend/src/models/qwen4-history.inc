@@ -758,13 +758,31 @@ static std::vector<int> rba_oracle_top(const float *score,int n,const std::vecto
     return ids;
 }
 // Four consecutive key rows followed by their four value rows in each slot.
-static constexpr int resident_view_rows=8*(16384+544);
+static int rba_capacity_blocks(){
+    const char *setting=getenv("PHONE_RBA_BLOCKS");
+    if(!setting || !*setting)return 16384;
+    return std::clamp(atoi(setting),512,65536);
+}
+static float rba_bias_sigma(){
+    const char *setting=getenv("PHONE_RBA_BIAS");
+    if(!setting || !*setting)return 0.5f;
+    char *end=nullptr;
+    const float v=strtof(setting,&end);
+    return (end!=setting && std::isfinite(v) && v>=0.f && v<=8.f)?v:0.5f;
+}
+static int resident_view_rows(){
+    return 8*(rba_capacity_blocks()+544);
+}
 static rba_pool &restore_rba_pool(layer &l){
     if(!l.rba)l.rba=std::make_unique<rba_pool>();
     auto &state=*l.rba;
     if(l.saved_rba.position>=0){
         GGML_ASSERT(state.ages.empty() && state.position<0);
         state.position=l.saved_rba.position;
+        const size_t cap=size_t(rba_capacity_blocks());
+        if(l.saved_rba.ages.size()>cap){
+            l.saved_rba.ages.erase(l.saved_rba.ages.begin(),l.saved_rba.ages.end()-cap);
+        }
         if(getenv("PHONE_RBA_COALESCED_READS")){
             // A restored ID affects the very first ranking. Its archived KV
             // payload is needed only if that ranking selects it for attention.
@@ -786,7 +804,7 @@ static ggml_tensor *rba_device_bank(layer &l,int features){
     if(state.device_bank)return state.device_bank;
     GGML_ASSERT(!state.bank && l.row_bytes==ggml_row_size(GGML_TYPE_Q8_0,features));
     state.bank_ctx=ggml_init({4*ggml_tensor_overhead(),nullptr,true});
-    state.device_bank=ggml_new_tensor_2d(state.bank_ctx,GGML_TYPE_Q8_0,features,resident_view_rows+4);
+    state.device_bank=ggml_new_tensor_2d(state.bank_ctx,GGML_TYPE_Q8_0,features,resident_view_rows()+4);
     const size_t page=getpagesize();
     state.bank_bytes=(ggml_nbytes(state.device_bank)+page-1)/page*page;
     void *bytes=mmap(nullptr,state.bank_bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
@@ -818,7 +836,7 @@ static void assign_rba_payload(rba_pool &state,rba_pool::record &entry,int id,si
     GGML_ASSERT(!entry.payload);
     if(getenv("PHONE_RBA_RECORD_BANK")){
         if(!state.bank){
-            state.bank_bytes=16384*bytes;
+            state.bank_bytes=size_t(rba_capacity_blocks())*bytes;
             void *bank=mmap(nullptr,state.bank_bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
             if(bank==MAP_FAILED)throw std::runtime_error("cannot reserve the RBA KV pool");
             state.bank=(uint8_t*)bank;
@@ -852,12 +870,14 @@ static void rba_admit(ggml_tensor *out,int ith,int,void *ctx){
     const float *raw=(const float*)out->src[0]->data;
     thread_local std::vector<float> adjusted;
     thread_local std::vector<int> ids;
+    const size_t rba_cap=size_t(rba_capacity_blocks());
+    const float rba_bias=rba_bias_sigma();
     float bonus=0;
     if(!out->src[2] || getenv("PHONE_CHECK_RBA")){
         adjusted.assign(raw,raw+blocks);
         double mean=std::accumulate(raw,raw+blocks,0.)/blocks,var=0;
         for(float x:adjusted){double delta=x-mean;var+=delta*delta;}
-        bonus=.5f*sqrt(var/blocks);
+        bonus=rba_bias*sqrt(var/blocks);
         GGML_ASSERT(std::isfinite(bonus));
     }
     if(out->src[2]){
@@ -881,7 +901,7 @@ static void rba_admit(ggml_tensor *out,int ith,int,void *ctx){
         order.erase(std::remove_if(order.begin(),order.end(),[&](int id){return nominated[id];}),order.end());
         for(int id:ids)if(prior[id])order.push_back(id);
         for(int id:ids)if(!prior[id])order.push_back(id);
-        if(order.size()>16384)order.erase(order.begin(),order.end()-16384);
+        if(order.size()>rba_cap)order.erase(order.begin(),order.end()-rba_cap);
         ++state.verified_admissions;
     }
     CC_SHA256_Update(&state.admitted_trace,ids.data(),512*sizeof(int));
@@ -899,7 +919,7 @@ static void rba_admit(ggml_tensor *out,int ith,int,void *ctx){
         reads.emplace_back(id,entry.payload);
     };
     for(int id:missing){
-        if(state.ages.size()==16384){
+        if(state.ages.size()>=rba_cap){
             int evicted=state.ages.front();
             if(state.mask)((uint32_t*)state.mask->data)[evicted/32]&=~(1u<<(evicted%32));
             if(state.bank){
@@ -1008,12 +1028,15 @@ static void rba_batch_admit(ggml_tensor *out,int ith,int,void *ctx) {
         if(state.fetch.valid())state.fetch.get();
         order.assign(state.ages.begin(),state.ages.end());
     }else order=l.saved_rba.ages;
+    const size_t rba_cap=size_t(rba_capacity_blocks());
+    const float rba_bias=rba_bias_sigma();
+    if(order.size()>rba_cap)order.erase(order.begin(),order.end()-rba_cap);
     l.provisional_rba.clear();
     const auto *positions=static_cast<const int *>(out->src[1]->data);
     const auto *unbiased=static_cast<const char *>(out->src[2]->data);
     struct Candidate { int id; float score; };
     std::vector<Candidate> candidates;
-    candidates.reserve(16384+512);
+    candidates.reserve(rba_cap+512);
     constexpr uint8_t resident=1,nominated=2;
     thread_local std::vector<uint8_t> membership;
     // Archive admission IDs are dense. Keep membership in a byte per key
@@ -1031,7 +1054,7 @@ static void rba_batch_admit(ggml_tensor *out,int ith,int,void *ctx) {
             const auto *moments=reinterpret_cast<const float *>(static_cast<const char *>(out->src[3]->data)+row*out->src[3]->nb[1]);
             const float mean=moments[0]/blocks;
             const float variance=std::max(0.f,moments[1]/blocks-mean*mean);
-            bonus=.5f*std::sqrt(variance);
+            bonus=rba_bias*std::sqrt(variance);
         }else{
             const double mean=std::accumulate(raw,raw+blocks,0.)/blocks;
             double variance=0;
@@ -1039,7 +1062,7 @@ static void rba_batch_admit(ggml_tensor *out,int ith,int,void *ctx) {
                 const double difference=raw[key]-mean;
                 variance+=difference*difference;
             }
-            bonus=.5f*std::sqrt(variance/blocks);
+            bonus=rba_bias*std::sqrt(variance/blocks);
         }
         candidates.clear();
         for(int id:order)if(id<blocks)candidates.push_back({id,raw[id]+bonus});
@@ -1083,8 +1106,8 @@ static void rba_batch_admit(ggml_tensor *out,int ith,int,void *ctx) {
                 membership[candidate.id]=resident;
             }
         }
-        if(order.size()>16384){
-            const auto displaced=order.end()-16384;
+        if(order.size()>rba_cap){
+            const auto displaced=order.end()-rba_cap;
             for(auto it=order.begin();it!=displaced;++it)membership[*it]=0;
             order.erase(order.begin(),displaced);
         }
@@ -1109,7 +1132,7 @@ static void rba_active(ggml_tensor *out,int ith,int,void *ctx){
     if(out->src[2]->ne[0]>1){
         const auto *plan=(const int*)out->src[2]->data;
         const int count=plan[1];
-        GGML_ASSERT(count>=512 && count<=16385);
+        GGML_ASSERT(count>=512 && count<=rba_capacity_blocks()+1);
         ids.resize(count);std::iota(ids.begin(),ids.end(),0);
         auto better=[&](int a,int b){return scores[a]==scores[b]?plan[2+a]<plan[2+b]:scores[a]>scores[b];};
         if(count>512)std::nth_element(ids.begin(),ids.begin()+512,ids.end(),better);
@@ -1172,22 +1195,23 @@ static void select_resident_rows(ggml_tensor *dst,layer &l){
         memcpy(state.bank+(row+4)*b,(const uint8_t*)v->data+cell*v->nb[2],b);
         append(row);
     };
+    const int rba_cap=rba_capacity_blocks();
     for(int j=0;j<512;++j){
         const int id=top[j];
         GGML_ASSERT(id>=0 && (!j || id>top[j-1]));
         if(id<pools){
             const int slot=state.physical_slots.at(id);
-            GGML_ASSERT(slot>=0 && slot<16384);
+            GGML_ASSERT(slot>=0 && slot<rba_cap);
             for(int r=0;r<4;++r)append(8*slot+r);
             ++bins[int(int64_t(id)*4/pools)];++historical;
         }else{
             const int block=id-pools;
             GGML_ASSERT(block<members->ne[1] && ((const ggml_fp16_t*)visible->data)[block]==0);
-            int row=8*(16384+local++);
+            int row=8*(rba_cap+local++);
             for(int r=0;r<4;++r)copy_live(((const int*)members->data)[4*block+r],row+r);
         }
     }
-    const int newest=8*(16384+local);
+    const int newest=8*(rba_cap+local);
     const int *cells=(const int*)tail->data;
     for(int j=int(tail->ne[0])-1,r=0;j>=0;--j){
         if(cells[j]>=0 && cells[j]<k->ne[2])copy_live(cells[j],newest+r++);
@@ -1462,20 +1486,31 @@ static void gather_union(ggml_tensor *dst,layer &l){
         for(const auto &g:groups)slots[g.first]=-1;
         std::sort(groups.begin(),groups.end(),[](const auto &a,const auto &b){return a.first<b.first;});
     }
-    thread_local std::vector<uint8_t> claimed;
+    thread_local std::vector<uint8_t> claimed,rba_protected;
     const int grouped_width=getenv("PHONE_BATCH_RBA_WIDTH_FIVE")?5:4;
     const bool grouped_verification=nt>=2 && nt<=grouped_width && getenv("PHONE_BATCH_RBA_GROUPED_KV");
     if(stable){
         GGML_ASSERT(!absolute && (nt==1 || nt==4 || grouped_verification) && list_stride && cap/4>=budget*nt+nt);
         claimed.assign(cap/4,0);
+        rba_protected.assign(cap/4,0);
         if(l.bank_address && l.bank_address!=out)throw std::runtime_error("streaming decode KV buffer moved");
         l.bank_address=out;
         if(l.bank_owner.empty())l.bank_owner.assign(claimed.size(),-1);
         GGML_ASSERT(l.bank_owner.size()==claimed.size());
         if(l.bank_slot.size()<size_t(pools))l.bank_slot.resize(pools,-1);
         for(const auto &g:groups)if(g.first<pools && l.bank_slot[g.first]>=0)claimed[l.bank_slot[g.first]]=1;
+        if(!l.provisional_rba.empty()){
+            for(int id:l.provisional_rba.back().ages)
+                if(id>=0 && size_t(id)<l.bank_slot.size() && l.bank_slot[id]>=0)
+                    rba_protected[l.bank_slot[id]]=1;
+        }else if(l.rba){
+            for(int id:l.rba->ages)
+                if(id>=0 && size_t(id)<l.bank_slot.size() && l.bank_slot[id]>=0)
+                    rba_protected[l.bank_slot[id]]=1;
+        }
     }
     uint64_t bank_hits=0;
+    const int rba_cap=rba_capacity_blocks();
     int cursor=0,local_slots=0;
     for(size_t i=0;i<groups.size();++i){
         auto &g=groups[dense?ordered_slots[i]:i];
@@ -1487,12 +1522,12 @@ static void gather_union(ggml_tensor *dst,layer &l){
         if(resident_view){
             if(g.first<pools){
                 const uint8_t *payload=l.rba->resident.at(g.first).payload;
-                GGML_ASSERT(payload && payload>=out && payload<out+16384*record);
+                GGML_ASSERT(payload && payload>=out && payload<out+size_t(rba_cap)*record);
                 cursor=int((payload-out)/b);
                 GGML_ASSERT(cursor%8==0);
                 ++l.rba->used;already_loaded=true;
                 first_pool=std::min(first_pool.load(),g.first);last_pool=std::max(last_pool.load(),g.first);
-            }else cursor=8*(16384+local_slots++);
+            }else cursor=8*(rba_cap+local_slots++);
         }
         if(stable){
             const bool archived=g.first<pools;
@@ -1500,7 +1535,13 @@ static void gather_union(ggml_tensor *dst,layer &l){
             if(slot>=0){already_loaded=true;++bank_hits;}
             else{
                 int count=int(claimed.size());
-                while(count && claimed[l.bank_clock]){l.bank_clock=(l.bank_clock+1)%claimed.size();--count;}
+                while(count && (claimed[l.bank_clock] || rba_protected[l.bank_clock])){
+                    l.bank_clock=(l.bank_clock+1)%claimed.size();--count;
+                }
+                if(!count){
+                    count=int(claimed.size());
+                    while(count && claimed[l.bank_clock]){l.bank_clock=(l.bank_clock+1)%claimed.size();--count;}
+                }
                 GGML_ASSERT(count);
                 slot=l.bank_clock;l.bank_clock=(slot+1)%claimed.size();claimed[slot]=1;
                 if(l.bank_owner[slot]>=0)l.bank_slot[l.bank_owner[slot]]=-1;
@@ -1970,8 +2011,10 @@ extern "C" void phone_history_stats(){
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     printf("history_available_memory=%zu\n",os_proc_available_memory());
 #endif
+    const int rba_cap=rba_capacity_blocks();
+    const float rba_bias=rba_bias_sigma();
     uint64_t rq=0,loads=0,used=0;unsigned active_layers=0;
-    size_t min_res=16384,max_res=0;
+    size_t min_res=size_t(rba_cap),max_res=0;
     for(const auto &l:layers)if(l.rba){
         ++active_layers;rq+=l.rba->queries;loads+=l.rba->loads;used+=l.rba->used;
         min_res=std::min(min_res,l.rba->resident.size());max_res=std::max(max_res,l.rba->resident.size());
@@ -2005,8 +2048,8 @@ extern "C" void phone_history_stats(){
         printf("attention_rba_io mode=%s file_reads=%llu bytes_requested=%llu\n",getenv("PHONE_RBA_COALESCED_READS")?(getenv("PHONE_HISTORY_UNCACHED_RECORDS")?"uncached_gap_three":"gap_three"):"uncached_records",(unsigned long long)calls,(unsigned long long)bytes);
     }
     if(rq && getenv("PHONE_RBA_RECORD_BANK"))puts("attention_rba_record_bank=1");
-    if(rq)printf("attention_rba layers=%u capacity_blocks=16384 positions=65536 bias_sigma=0.5 lookahead=1 active_limit=512 queries=%llu archive_fills=%llu archived_active_hits=%llu min_resident=%zu max_resident=%zu\n",
-        active_layers,(unsigned long long)rq,(unsigned long long)loads,(unsigned long long)used,min_res,max_res);
+    if(rq)printf("attention_rba layers=%u capacity_blocks=%d positions=%d bias_sigma=%.2f lookahead=1 active_limit=512 queries=%llu archive_fills=%llu archived_active_hits=%llu min_resident=%zu max_resident=%zu\n",
+        active_layers,rba_cap,4*rba_cap,rba_bias,(unsigned long long)rq,(unsigned long long)loads,(unsigned long long)used,min_res,max_res);
     if(metal_archive_layers)printf("history_metal_layers=%u mapped_bytes=%zu prefix_bytes_requested=%llu\n",metal_archive_layers,metal_archive_bytes,
                                   (unsigned long long)prefix_gpu_reads.load());
     struct rusage usage{};getrusage(RUSAGE_SELF,&usage);

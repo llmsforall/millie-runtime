@@ -49,10 +49,15 @@ int main(int argc,char **argv) {
         const auto model=millie2::flash::modelAlias(argv[1]);
         std::mutex inference;
         httplib::Server server;
+        const int residentExperts=getenv("PHONE_FLASH_RESIDENTS")?std::stoi(getenv("PHONE_FLASH_RESIDENTS")):64;
+        const double expertBias=getenv("PHONE_BIAS")?std::stod(getenv("PHONE_BIAS")):0.5;
+        const bool hasException=getenv("PHONE_FLASH_ONE_EXEMPT")!=nullptr;
+        const int rbaBlocks=getenv("PHONE_RBA_BLOCKS")?std::stoi(getenv("PHONE_RBA_BLOCKS")):16384;
+        const double rbaBias=getenv("PHONE_RBA_BIAS")?std::stod(getenv("PHONE_RBA_BIAS")):0.5;
         millie2::chatMetadata(server,model,argv[5],1048576,{{"backend","metal"},{"attention","streamed"},
-            {"resident_experts",64},{"expert_bias",0.5},{"exception",false},{"kv_type","Q8_0"},
+            {"resident_experts",residentExperts},{"expert_bias",expertBias},{"exception",hasException},{"kv_type","Q8_0"},
             {"hyperconnection_precision",session.hyperconnectionPrecision.UTF8String},
-            {"resident_tokens",65536},{"bias_std",0.5}},projector!=nil);
+            {"resident_tokens",4*rbaBlocks},{"bias_std",rbaBias}},projector!=nil);
         server.Post("/tokenize",[&](const auto &req,auto &res){@autoreleasepool {try{
             auto body=Json::parse(req.body);
             auto tokens=[session tokenize:text(body.value("content",body.value("prompt",std::string())))];

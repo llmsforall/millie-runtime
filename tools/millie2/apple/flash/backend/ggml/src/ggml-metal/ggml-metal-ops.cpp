@@ -423,12 +423,13 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_dispatch_threadgroups(ctx->enc,tiles,1,1,256,1,1);break;
             }
             if(node->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424253){
-                uint32_t cols=node->ne[0];
+                struct { uint32_t cols; float bias; } cfg{uint32_t(node->ne[0]), 0.5f};
+                if(node->op_params[0])memcpy(&cfg.bias,&node->op_params[0],sizeof(float));
                 ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,"phone_rba_bonus"));
                 for(int j=0;j<4;++j)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[j]),j);
                 ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),4);
-                ggml_metal_encoder_set_bytes(ctx->enc,&cols,sizeof(cols),5);
-                ggml_metal_encoder_dispatch_threadgroups(ctx->enc,(cols+255)/256,1,1,256,1,1);
+                ggml_metal_encoder_set_bytes(ctx->enc,&cfg,sizeof(cfg),5);
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc,(cfg.cols+255)/256,1,1,256,1,1);
                 static bool seen=false;if(!seen){seen=true;puts("rba_gpu_admission_bias=1");}
                 break;
             }
@@ -467,27 +468,27 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     q->nb[2]==q->ne[1]*q->nb[1] && props->has_tensor && props->has_bfloat;
                 const bool wide_tensor=tensor_selector && q->ne[2]%32==0;
                 const uint32_t groups=getenv("PHONE_WIDE_ARCHIVE_INDEX")?8:1;
-                const bool three=!plan && !append_live && q->ne[2]==3 && index->ne[2]>=16384 &&
+                const bool three=!plan && !append_live && q->ne[2]==3 && index->ne[2]>=512 &&
                     getenv("PHONE_BATCH_RBA_GROUPED_KV");
                 const bool four=three || (!plan && q->ne[2]%4==0 && (append_live || getenv("PHONE_FOUR_SELECTOR_QUERIES")));
                 const bool paired=getenv("PHONE_Q8_PAIR_INDEX") && !plan &&
-                    (q->ne[2]%2==0 || (!append_live && q->ne[2]==5 && index->ne[2]>=16384));
+                    (q->ne[2]%2==0 || (!append_live && q->ne[2]==5 && index->ne[2]>=512));
                 const uint32_t queries=four?4:paired?2:1;
                 uint32_t cfg[]={uint32_t(index->ne[2]),uint32_t(node->ne[0]),uint32_t(q->nb[2]/4),uint32_t(q->nb[1]/4),
                                uint32_t(plan!=nullptr),uint32_t(live?live->nb[2]:0),uint32_t(live && live->type==GGML_TYPE_F32),groups,queries,
                                uint32_t(append_live?live->nb[1]/sizeof(float):0),uint32_t(q->ne[2])};
                 const bool native_round=!append_live && getenv("PHONE_NATIVE_SELECTOR_ROUND") && ggml_metal_device_get_props(ctx->dev)->has_bfloat;
-                const bool staged=!plan && !append_live && !four && index->ne[2]>=16384 && getenv("PHONE_STAGE_SELECTOR_KEYS");
+                const bool staged=!plan && !append_live && !four && index->ne[2]>=512 && getenv("PHONE_STAGE_SELECTOR_KEYS");
                 const char *kernel=four?(native_round?"phone_archive_score_q8_bfloat_four":"phone_archive_score_q8_four"):
                     (native_round?"phone_archive_score_q8_bfloat":"phone_archive_score_q8");
                 if(staged)kernel=native_round?"phone_archive_score_q8_bfloat_staged":"phone_archive_score_q8_staged";
-                const bool words=!plan && !append_live && !four && index->ne[2]>=16384 && getenv("PHONE_WORD_SELECTOR_KEYS");
+                const bool words=!plan && !append_live && !four && index->ne[2]>=512 && getenv("PHONE_WORD_SELECTOR_KEYS");
                 if(words)kernel=native_round?"phone_archive_score_q8_bfloat_words":"phone_archive_score_q8_words";
                 if(three)kernel=native_round?"phone_archive_score_q8_bfloat_three":"phone_archive_score_q8_three";
                 if(append_live)kernel=four?"phone_archive_score_q8_append_four":"phone_archive_score_q8_append";
                 if(tensor_selector)kernel=wide_tensor?"phone_archive_score_tensor_append_wide":"phone_archive_score_tensor_append";
                 if(native_round && !plan && !append_live && !staged && !words && q->ne[2]==1 &&
-                   index->ne[2]>=16384 && getenv("PHONE_RBA_PRIORITY_READS"))
+                   index->ne[2]>=512 && getenv("PHONE_RBA_PRIORITY_READS"))
                     kernel="phone_archive_score_q8_bfloat_full_single";
                 ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,kernel));
                 if(staged){static bool seen=false;if(!seen){seen=true;puts("staged_full_selector_q8=1");}}
@@ -525,10 +526,12 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 const ggml_tensor *arch=node->src[1],*live=node->src[2];
                 GGML_ASSERT(arch->type==GGML_TYPE_F16 && (live->type==GGML_TYPE_F16 || live->type==GGML_TYPE_F32));
                 uint32_t cfg[]={uint32_t(arch->ne[2]),uint32_t(live->ne[2]),uint32_t(live->nb[2]),uint32_t(live->type==GGML_TYPE_F32)};
+                uint32_t max_rows=uint32_t(node->ne[2]);
                 ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,"phone_rba_candidate_keys"));
                 for(int j=0;j<3;++j)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[j]),j);
                 ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),3);
                 ggml_metal_encoder_set_bytes(ctx->enc,cfg,sizeof(cfg),4);
+                ggml_metal_encoder_set_bytes(ctx->enc,&max_rows,sizeof(max_rows),5);
                 ggml_metal_encoder_dispatch_threadgroups(ctx->enc,(node->ne[2]+7)/8,1,1,256,1,1);
                 static bool seen=false;if(!seen){seen=true;puts("rba_candidate_only_index=1");}
                 break;

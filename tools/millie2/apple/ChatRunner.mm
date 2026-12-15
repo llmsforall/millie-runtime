@@ -56,9 +56,10 @@ int main(int argc, char **argv) {
             const float expertBias = experts ? experts->second : 1.5f;
             options["resident_experts"] = residents;
             options["expert_bias"] = expertBias;
-            if (profile) {
-                options["resident_tokens"] = profile->residentTokens;
-                options["bias_std"] = profile->bias;
+            if (attention == "streamed") {
+                const FixedKVProfile activeProfile = profile.value_or(FixedKVProfile{});
+                options["resident_tokens"] = activeProfile.residentTokens;
+                options["bias_std"] = activeProfile.bias;
             }
             const size_t context = attention == "native" ? 4096 : std::min(1000000, 262144 * yarn);
             millie2::chatMetadata(server, alias, manifest.at("model_sha256"), context, options);
