@@ -403,15 +403,39 @@ std::string draftFileIdentity(const char *path) {
         return std::string("fda-draft-sha256/")+hash;
 #endif
     struct stat file{};
-    if (stat(path,&file) || !S_ISREG(file.st_mode)) throw std::invalid_argument("Invalid DFlash head path");
-    return std::to_string(file.st_dev)+"/"+std::to_string(file.st_ino)+"/"+std::to_string(file.st_size)+"/"+
-        std::to_string(file.st_mtimespec.tv_sec)+"/"+std::to_string(file.st_mtimespec.tv_nsec)+"/"+
-        std::to_string(file.st_ctimespec.tv_sec)+"/"+std::to_string(file.st_ctimespec.tv_nsec);
+    if (stat(path,&file) || !S_ISREG(file.st_mode) || file.st_size<=0)
+        throw std::invalid_argument("Invalid DFlash head path");
+    std::ifstream input(path,std::ios::binary);
+    if (!input) throw std::invalid_argument("Could not open DFlash head");
+    constexpr size_t sampleBytes=64U<<10;
+    const size_t totalBytes=size_t(file.st_size);
+    const size_t headBytes=std::min(totalBytes,sampleBytes);
+    const size_t tailOffset=totalBytes>headBytes ? std::max(headBytes,totalBytes-sampleBytes) : totalBytes;
+    const size_t tailBytes=totalBytes-tailOffset;
+    std::vector<char> sample(headBytes+tailBytes);
+    if (!input.read(sample.data(),std::streamsize(headBytes)))
+        throw std::invalid_argument("Could not read DFlash head header");
+    if (tailBytes) {
+        input.seekg(std::streamoff(tailOffset));
+        if (!input.read(sample.data()+headBytes,std::streamsize(tailBytes)))
+            throw std::invalid_argument("Could not read DFlash head trailer");
+    }
+    return std::string("dflash-content-v1/")+std::to_string(totalBytes)+"/"+digest(sample.data(),sample.size());
 }
 
 std::string draftKey(const std::string &model, const Tokens &tokens, size_t count) {
     const auto value=model+"/dflash/attention-input/"+digest(tokens.data(),count*sizeof(llama_token));
     return digest(value.data(),value.size());
+}
+
+bool hasValidDraftPrefix(const fs::path &prefix, const std::string &key) {
+    std::ifstream input(prefix/draftCheckpoint,std::ios::binary|std::ios::ate);
+    const size_t headerSize=2*key.size();
+    if (!input || input.tellg()<=std::streamoff(headerSize) ||
+        input.tellg()>std::streamoff(headerSize+draftCheckpointLimit)) return false;
+    std::string savedKey(key.size(),'\0');
+    input.seekg(0);
+    return bool(input.read(savedKey.data(),savedKey.size())) && savedKey==key;
 }
 
 std::vector<uint8_t> readDraftPrefix(const fs::path &prefix, const std::string &key) {
@@ -639,7 +663,7 @@ struct Sequence {
     } else if ([_hyperconnectionPrecision isEqualToString:@"q8"]) {
         wideOptions[@"PHONE_WIDE_EXPERT_F16"]=@"1";
 #if TARGET_OS_IOS
-        const bool densePrefill=_ipadWidePrefill;
+        const bool densePrefill=ram>=(11ULL<<30);
 #else
         const bool densePrefill=ram>=(24ULL<<30);
 #endif
@@ -1170,14 +1194,20 @@ struct Sequence {
     if(!generate && reused==ids.size() && source==dest)
         return @{@"status":@"loaded",@"promptTokens":@(reused),@"promptTokensDecoded":@0,@"promptTokensReused":@(reused),@"promptEvalMillis":@0};
     if(generate && reused==ids.size())reused=0;
-    // Short prefixes saved before DFlash was enabled have no draft state.
-    // Replay them once so a prewarmed or existing chat can begin speculating.
+    // Short prefixes saved before DFlash was enabled (or with a different draft
+    // head identity) have no usable draft state. Replay and re-save them once so
+    // a prewarmed or existing chat can begin speculating immediately.
     const bool hasDraft=!_draftPath.empty();
-    if (generate && !stage && !prefillOnly && !verifying && !forcePlainDecode && hasDraft &&
+    size_t effectiveSystemMatch=systemMatch;
+    size_t effectiveChatMatch=chatMatch;
+    if ((generate || (stage && stage->capture)) && !prefillOnly && !verifying && !forcePlainDecode && hasDraft &&
         [request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue] == 0 &&
         reused && reused < widePrefillMinTokens &&
-        !fs::is_regular_file(source / draftCheckpoint))
+        !hasValidDraftPrefix(source, draftKey(_draftIdentity, ids, reused))) {
+        if (source == systemPath) effectiveSystemMatch = 0;
+        if (source == dest) effectiveChatMatch = 0;
         reused = 0;
+    }
     const size_t initialReuse=reused;
     const size_t baseLiveWindow=configuredHistoryWindow();
     bool highMemoryArchiveProfile=false, highMemoryIPhone=false;
@@ -1251,7 +1281,7 @@ struct Sequence {
 #if TARGET_OS_IOS
     if (_ipadWidePrefill)wideThreshold=128;
 #endif
-    const bool savedDraft=reused && fs::is_regular_file(source/draftCheckpoint);
+    const bool savedDraft=reused && hasDraft && hasValidDraftPrefix(source,draftKey(_draftIdentity,ids,reused));
     bool savedReplay=false;
     if (reused) {
         std::ifstream layout(source/recurrentLayout);
@@ -1289,7 +1319,7 @@ struct Sequence {
     const bool layerArchive=highMemoryArchiveProfile && reused>=minLayerPrefix &&
         !benchmarkArchiveWidth && wideQ8Prefill && compactArchive && !_compactExpertBanks &&
         getenv("PHONE_HISTORY_ROW_LIST") && uncachedTokens>=minLayerPrefillTokens &&
-        !verifying && (bootstrap || tunedLongDecode || shortReply || explicitWide);
+        !verifying;
     relativeArchive |= layerArchive;
     int layerWindowRows=4096;
 #if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
@@ -1299,30 +1329,27 @@ struct Sequence {
         layerWindowRows=rows;
     }
 #endif
-    bool widerIPadArchive=false;
+    bool widerDeviceArchive=false;
 #if TARGET_OS_IOS
-    widerIPadArchive=highMemoryArchiveProfile && _ipadWidePrefill && uncachedTokens>=minLayerPrefillTokens;
+    widerDeviceArchive=highMemoryArchiveProfile && uncachedTokens>=64;
 #endif
     const int archivePrefillWidth=layerArchive ? layerWindowRows : benchmarkArchiveWidth ? benchmarkArchiveWidth : relativeArchive ?
         (uncachedTokens<=192 ? 192 : uncachedTokens<512 ? 256 : uncachedTokens<1024 ? 512 : 1024) :
-        compactArchive ? (TARGET_OS_IOS?1024:512) : highMemoryMac() ? 512 : (reused>=65536 || widerIPadArchive) ? 256 : 64;
-    // A high-memory Mac still takes the wide path for a 64-row suffix and
-    // submits the rest of a larger one in batches of up to 512 rows.
+        compactArchive ? (TARGET_OS_IOS?1024:512) : highMemoryMac() ? 512 : (prefixHasArchive || reused>=baseLiveWindow || widerDeviceArchive) ? 256 : 64;
+    // High-memory devices still take the wide path for a 64-row suffix and
+    // submit the rest of a larger one in batches of up to 256-512 rows.
     const int minArchiveRows=layerArchive ? 2048 : relativeArchive ? std::max(64,archivePrefillWidth-63) :
-        highMemoryMac() && !compactArchive && !benchmarkArchiveWidth ? 64 : archivePrefillWidth;
+        (highMemoryMac() || highMemoryArchiveProfile) && !compactArchive && !benchmarkArchiveWidth ? 64 : archivePrefillWidth;
     const size_t archiveStart=prefixHasArchive ? reused : baseLiveWindow;
     const bool wideArchive=wideQ8Prefill && !_compactExpertBanks && ids.size()>=archiveStart+minArchiveRows &&
         ids.size()-std::max(reused,archiveStart)>=minArchiveRows;
     const bool tunedArchive=benchmarkArchiveWidth && wideArchive && compactArchive;
     const bool clampPrefillSlots=!layerArchive && (!generate || prefillOnly);
-    FlashRequestProfile profile((_bf16Prefill || wideArchive) && (ids.size()>=65536 || tunedArchive),
+    FlashRequestProfile profile((_bf16Prefill || wideArchive) && (prefixHasArchive || ids.size()>baseLiveWindow || tunedArchive),
         wideArchive,wideArchive && compactArchive,clampPrefillSlots);
     if(tunedArchive && benchmarkArchiveWidth>=512)profile.set("PHONE_PHYSICAL_SLOTS","32");
     if (wideQ8Prefill) {
         for (NSString *key in _wideQ8PrefillOptions) {
-            if ((prefixHasArchive || ids.size()>baseLiveWindow) && ([key isEqualToString:@"PHONE_WIDE_DENSE_F16"] ||
-                    [key isEqualToString:@"PHONE_WIDE_DENSE_ATTN"] ||
-                    [key isEqualToString:@"PHONE_WIDE_PLE_PREFETCH"]))continue;
             profile.set(key.UTF8String,[_wideQ8PrefillOptions[key] UTF8String]);
         }
         if (!_customPhysicalSlots) {
@@ -1337,7 +1364,7 @@ struct Sequence {
     }
     const size_t activeLiveWindow=configuredHistoryWindow();
     const bool archiveWillBeUsed=prefixHasArchive || (expectedTotalTokens>activeLiveWindow);
-    const bool boundedLivePrefill=highMemoryArchiveProfile && !highMemoryMac() && wideQ8Prefill &&
+    const bool boundedLivePrefill=highMemoryIPhone && wideQ8Prefill &&
         !prefixHasArchive && reused<activeLiveWindow && (stage || (autoPrefill && uncachedTokens>=2048));
 #if TARGET_OS_IOS
     constexpr uint64_t highBankHeadroom=5'500'000'000ULL;
@@ -1397,7 +1424,7 @@ struct Sequence {
     std::vector<uint8_t> draftState;
     if (useDraft && reused) {
         draftState=readDraftPrefix(source,draftKey(_draftIdentity,ids,reused));
-        const bool seed=(tunedLongDecode || forceDraftSeed) && uncachedTokens>=2048;
+        const bool seed=uncachedTokens>=2048;
         useDraft=!draftState.empty() || seed;
     }
     if (useDraft && !_draftModel) _draftModel=DFlash::load(_draftPath.c_str());
@@ -1452,7 +1479,8 @@ struct Sequence {
     // Avoid splitting a live suffix that fits in one larger batch. Keep its
     // workspace bounded when there is also a streamed archive or less headroom.
     if (wideQ8Prefill && !wideArchive && !boundedLivePrefill && !prefixHasArchive && ids.size()<=activeLiveWindow &&
-            uncachedTokens>size_t(liveBatchLimit) && (uncachedTokens<=2048 || _ipadWidePrefill) &&
+            uncachedTokens>size_t(liveBatchLimit) &&
+            (uncachedTokens<=2048 || (_ipadWidePrefill && (ids.size()<=8192 || highMemIPad))) &&
             NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30) && os_proc_available_memory()>=5'500'000'000ULL) {
         liveBatchLimit=2048;
     }
@@ -1466,7 +1494,7 @@ struct Sequence {
     const size_t requiredLive=liveRowsInPrefix>0 ? size_t(liveRowsInPrefix)+64 : 0;
     const size_t liveContextCap=std::max(prefixHasArchive ? activeLiveWindow : baseLiveWindow, requiredLive);
     const size_t liveRows=!prefixHasArchive && reused<liveContextCap?std::min<size_t>(liveContextCap-reused,liveBatchLimit):0;
-    const size_t archiveRows=wideArchive?archivePrefillWidth:ids.size()>65536?32:4;
+    const size_t archiveRows=wideArchive?archivePrefillWidth:(prefixHasArchive || ids.size()>activeLiveWindow)?32:4;
     const bool widePrefill=_bf16Prefill || wideQ8Prefill;
     const auto prefillWidth=uint32_t(std::clamp<size_t>(ids.size()-reused,5,std::max({size_t(5),liveRows,archiveRows})));
     cp.n_ctx=uint32_t(liveContextCap+96);cp.n_batch=widePrefill?prefillWidth:64;cp.n_ubatch=widePrefill?prefillWidth:5;cp.n_threads=4;cp.n_threads_batch=_prefillThreads;
@@ -1558,8 +1586,8 @@ struct Sequence {
     // Benchmarks measure the whole prompt without writing prefix checkpoints.
     if((generate && !noCapture) || (stage && stage->capture)){
         if(systemTokens.size()<=ids.size() && std::equal(systemTokens.begin(),systemTokens.end(),ids.begin()))
-            capture(systemTokens.size(),systemPath,systemMatch);
-        if([request[@"cacheTurn"] boolValue] && chat.length)capture(turnEnd,dest,chatMatch);
+            capture(systemTokens.size(),systemPath,effectiveSystemMatch);
+        if([request[@"cacheTurn"] boolValue] && chat.length)capture(turnEnd,dest,effectiveChatMatch);
     }
     void (^prefillProgress)(NSUInteger,NSUInteger)=request[@"prefillProgress"];
     const size_t wholePromptSize=stage?stage->tokens.size():ids.size();
@@ -1571,7 +1599,7 @@ struct Sequence {
     while(pos<int(ids.size()) && ![self stopRequested]){
         // Bound the archived query union and leave room for the four live tail rows.
         const bool wideBatch=wideArchive && int(ids.size())-pos>=minArchiveRows;
-        const int archiveWidth=wideBatch ? archivePrefillWidth : widePrefill && pos>=65536 ? 32 : 4;
+        const int archiveWidth=wideBatch ? archivePrefillWidth : widePrefill && (prefixHasArchive || pos>=int(activeLiveWindow)) ? 32 : 4;
         const int archiveCount=relativeArchive && wideBatch ? archiveWidth-pos%4 : archiveWidth-pos%archiveWidth;
         const int count=widePrefill && !prefixHasArchive && pos<int(activeLiveWindow)?std::min(liveBatchLimit,int(activeLiveWindow)-pos):archiveCount;
         const auto next=captures.upper_bound(pos);
