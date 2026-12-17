@@ -1865,6 +1865,16 @@ void llama_context::phone_release_prompt_workspace() {
 extern "C" void phone_release_prompt_workspace(llama_context *ctx) {
     ctx->phone_release_prompt_workspace();
 }
+void llama_context::phone_reset_context_graphs() {
+    synchronize();
+    ggml_backend_sched_reset(sched.get());
+    gf_res_prev_active=nullptr;
+    for(auto &cached:gf_res_prev)cached->reset();
+    gf_res_reserve->reset();
+}
+extern "C" void phone_reset_context_graphs(llama_context *ctx) {
+    ctx->phone_reset_context_graphs();
+}
 #endif
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -3283,6 +3293,24 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+#ifdef __APPLE__
+    if (batched && model.arch == LLM_ARCH_QWEN4EXP && !moe_cache && gf && ggml_graph_n_nodes(gf) > 512 && !backends.empty()) {
+        for (int i = 0, n = std::min(32, ggml_graph_n_nodes(gf)); i < n; ++i) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            for (int s = 0; s < GGML_MAX_SRC && node->src[s]; ++s) {
+                if (strcmp(node->src[s]->name, "inp_pos") == 0) {
+                    if (node->src[s]->ne[0] >= 16) {
+                        extern void phone_kickoff_layer1_prefill_read(ggml_backend_t, const llama_model *);
+                        phone_kickoff_layer1_prefill_read(backends[0].get(), &model);
+                    }
+                    i = n;
+                    break;
+                }
+            }
+        }
+    }
+#endif
+
     const int64_t phone_c0 = ggml_time_us();
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     phone_sched_us += ggml_time_us() - phone_c0;
@@ -3308,12 +3336,19 @@ ggml_status llama_context::graph_compute(
     return status;
 }
 
+#ifdef __APPLE__
+extern "C" void * phone_shared_prefill_dst(const ggml_tensor *);
+#endif
+
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
     // the slot maps of the MoE cache
-    if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
-        return true;
+    if (lctx->moe_cache) {
+        ggml_backend_synchronize(backend);
+        if (lctx->moe_cache->copy(backend, src, dst, graph)) {
+            return true;
+        }
     }
 
     auto & st = lctx->copy_experts;
@@ -3343,8 +3378,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+#ifdef __APPLE__
+        ggml_backend_synchronize(backend);
+        if (const void * shared_ids = phone_shared_prefill_dst(ids)) {
+            memcpy(st.ids_data.data(), shared_ids, ggml_nbytes(ids));
+        } else {
+            ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+            ggml_backend_synchronize(backend);
+        }
+#else
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
         ggml_backend_synchronize(backend);
+#endif
 
         st.used.assign(n_expert, false);
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
@@ -3370,9 +3415,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 #endif
 
 #ifdef __APPLE__
-    if(getenv("PHONE_PREFILL_READ") && !lctx->moe_cache && n_expert==256 && ids->ne[1]>8){
-        extern bool phone_prefill_read(ggml_backend_t,const ggml_tensor *,ggml_tensor *,const std::vector<bool>&);
-        if(phone_prefill_read(backend,src,dst,st.used)){
+    const bool deferred_banks = !getenv("PHONE_GPU_BANK");
+    if((getenv("PHONE_PREFILL_READ") || getenv("PHONE_SHORT_PREFILL_EXPERTS") || deferred_banks) &&
+       !lctx->moe_cache && n_expert==256 && (ids->ne[1]>8 || deferred_banks)){
+        extern bool phone_prefill_read(ggml_backend_t,const llama_model *,const ggml_tensor *,ggml_tensor *,const std::vector<bool>&,int64_t);
+        if(phone_prefill_read(backend,&lctx->get_model(),src,dst,st.used,ids->ne[1])){
             if(getenv("PHONE_TEE_PROMPT") || getenv("PHONE_PROMPT_TEE")){
                 extern void phone_tee_projection(const ggml_tensor *,const ggml_tensor *,const int32_t *,const void *);
                 extern void *phone_prefilled_base(const ggml_tensor *);
@@ -3383,6 +3430,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 #endif
     // group consecutive experts and copy them together
+    ggml_backend_synchronize(backend);
     for (int64_t first = 0; first < n_expert; ) {
         if (!st.used[first]) {
             first++;

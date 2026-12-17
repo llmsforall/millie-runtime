@@ -254,6 +254,12 @@ extern "C" bool phone_metal_shared_buffer(ggml_backend_buffer_t buffer) {
         ggml_metal_buffer_is_shared((ggml_metal_buffer_t)buffer->context);
 }
 
+extern "C" void phone_metal_buffer_set_residency(ggml_backend_buffer_t buffer, bool active) {
+    if (buffer && ggml_backend_buffer_is_metal(buffer)) {
+        ggml_metal_buffer_set_residency((ggml_metal_buffer_t)buffer->context, active);
+    }
+}
+
 //
 // buffer types
 //
@@ -877,10 +883,15 @@ static bool ggml_backend_metal_device_offload_op(ggml_backend_dev_t dev, const g
         return false;
     }
     int64_t minimum = ggml_metal_device_get_props(ctx_dev)->op_offload_min_batch_size;
-    if (op->op == GGML_OP_MUL_MAT_ID && op->src[0]->type == GGML_TYPE_Q4_0 &&
-        getenv("PHONE_SHORT_PREFILL_EXPERTS")) {
-        // Short chat suffixes can use the same routed Q4 matmul as a wider prefill.
-        minimum = std::min<int64_t>(minimum, 9);
+    if (op->op == GGML_OP_MUL_MAT_ID && op->src[0]->type == GGML_TYPE_Q4_0) {
+        if (!getenv("PHONE_GPU_BANK")) {
+            // When decode expert banks are deferred during prefill, even 1..8-token checkpoint tails
+            // must offload routed Q4 matmuls to Metal instead of falling back to CPU MUL_MAT_ID.
+            minimum = 1;
+        } else if (getenv("PHONE_SHORT_PREFILL_EXPERTS")) {
+            // Short chat suffixes and 9..31-token system checkpoints use the same routed Q4 matmul as wider prefill.
+            minimum = std::min<int64_t>(minimum, 9);
+        }
     }
     return get_op_batch_size(op) >= minimum;
 }

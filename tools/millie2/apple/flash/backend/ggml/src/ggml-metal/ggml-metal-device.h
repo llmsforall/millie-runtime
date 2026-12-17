@@ -375,8 +375,9 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
 ggml_metal_buffer_t ggml_metal_buffer_map (ggml_metal_device_t dev, void * ptr, size_t size, size_t max_tensor_size);
 
 void   ggml_metal_buffer_free     (ggml_metal_buffer_t buf);
-void * ggml_metal_buffer_get_base (ggml_metal_buffer_t buf);
-bool   ggml_metal_buffer_is_shared(ggml_metal_buffer_t buf);
+void * ggml_metal_buffer_get_base     (ggml_metal_buffer_t buf);
+bool   ggml_metal_buffer_is_shared    (ggml_metal_buffer_t buf);
+void   ggml_metal_buffer_set_residency(ggml_metal_buffer_t buf, bool active);
 
 void   ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size);
 void   ggml_metal_buffer_set_tensor   (ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);

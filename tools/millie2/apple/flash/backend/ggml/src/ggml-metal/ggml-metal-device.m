@@ -2090,6 +2090,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
     if(op->op==GGML_OP_CUSTOM && op->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]==0x51425052)return true;
     if(op->op==GGML_OP_CUSTOM && (op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x51455450 || op->op_params[GGML_MAX_OP_PARAMS/4-1]==0x51455453))return true;
     if(op->op==GGML_OP_CUSTOM && op->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]==0x514e5250)return true;
+    if(op->op==GGML_OP_CUSTOM && op->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]==0x44464356)return true;
+    if(op->op==GGML_OP_CUSTOM && op->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]==0x4446534c)return true;
     if(op->op==GGML_OP_CUSTOM && op->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]==0x51425347)return true;
     if(op->op==GGML_OP_CUSTOM && op->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]==0x51425043)return true;
     if(op->op==GGML_OP_CUSTOM && op->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]==0x51425044)return true;
@@ -2643,6 +2645,7 @@ struct ggml_metal_buffer {
     struct ggml_metal_buffer_wrapper buffers[GGML_METAL_MAX_BUFFERS];
 
     bool use_residency_sets;
+    bool rset_resident;
 
     // optional MTLResidencySet
     // note: cannot use explicitly "id<MTLResidencySet>" here because it is not available on certain OSes
@@ -2707,6 +2710,7 @@ static bool ggml_metal_buffer_rset_init(ggml_metal_buffer_t buf) {
 
         [buf->rset commit];
         [buf->rset requestResidency];
+        buf->rset_resident = true;
 
         return true;
     }
@@ -2720,7 +2724,10 @@ static void ggml_metal_buffer_rset_free(ggml_metal_buffer_t buf) {
 #if defined(GGML_METAL_HAS_RESIDENCY_SETS)
     if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
         if (buf->rset) {
-            [buf->rset endResidency];
+            if (buf->rset_resident) {
+                [buf->rset endResidency];
+                buf->rset_resident = false;
+            }
             [buf->rset removeAllAllocations];
             [buf->rset commit];
             [buf->rset release];
@@ -2942,6 +2949,24 @@ void * ggml_metal_buffer_get_base(ggml_metal_buffer_t buf) {
 
 bool ggml_metal_buffer_is_shared(ggml_metal_buffer_t buf) {
     return buf->is_shared;
+}
+
+void ggml_metal_buffer_set_residency(ggml_metal_buffer_t buf, bool active) {
+#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+        if (buf && buf->rset && buf->rset_resident != active) {
+            if (active) {
+                [buf->rset requestResidency];
+            } else {
+                [buf->rset endResidency];
+            }
+            buf->rset_resident = active;
+        }
+    }
+#else
+    GGML_UNUSED(buf);
+    GGML_UNUSED(active);
+#endif
 }
 
 void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {

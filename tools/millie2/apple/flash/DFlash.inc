@@ -3,6 +3,7 @@ struct DFlash {
     llama_batch_ext *batch=nullptr;
     int mask=0;
     int vocabSize=0;
+    uint32_t allocatedCtx=0;
     static constexpr int maxBatchWidth=128;
     int batchWidth=maxBatchWidth;
     static constexpr int candidateCount=16;
@@ -34,7 +35,8 @@ struct DFlash {
         auto params=llama_context_default_params();
         params.ctx_other=target;
         params.swa_full=false;
-        params.n_ctx=uint32_t(std::max<size_t>(512,(prompt+size_t(budget)+255)/256*256));
+        params.n_ctx=uint32_t(std::max<size_t>(1024,(prompt+size_t(budget)+1024+255)/256*256));
+        allocatedCtx=params.n_ctx;
         // Reserve up to one target batch or the anchor and four proposals.
         batchWidth=std::clamp(targetBatchWidth, 5, maxBatchWidth);
         params.n_batch=params.n_ubatch=batchWidth;

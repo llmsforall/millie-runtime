@@ -24,6 +24,7 @@ ggml_metal_op_t ggml_metal_op_init(
 void phone_set_down_phase(ggml_metal_op_t ctx,int phase,void *buffer);
 void phone_record_commands(ggml_metal_op_t op,void *program);
 void phone_set_gate_phase(ggml_metal_op_t ctx,int phase);
+void phone_note_metal_split_tail(const struct ggml_cgraph * gf);
 int phone_fused_index(ggml_metal_op_t ctx,int offset);
 void ggml_metal_op_free(ggml_metal_op_t ctx);
 

@@ -161,3 +161,83 @@ extern "C" int millie_flash_open_prefix(llama_context *ctx,const char *directory
 extern "C" bool millie_flash_save_prefix(llama_context *ctx,const llama_token *ids,int count){
     return flash_history::checkpoint_session(ctx,ids,count);
 }
+extern "C" int millie_flash_archived_tokens(){
+    return 4*flash_history::pools;
+}
+extern "C" bool millie_flash_rebind_working_dir(const char *new_dir,int expected_end,int max_end){
+    using namespace flash_history;
+    if(!new_dir || !*new_dir || session_end!=expected_end || committed_pools!=pools || max_end<expected_end)
+        return false;
+    const int needed_pools=(max_end+3)/4;
+    const size_t page=size_t(getpagesize());
+    for(const auto &l:layers){
+        if(l.fd<0)continue;
+        if(!l.pooled || l.pooled->ne[2]<needed_pools)return false;
+        const size_t pinned=l.gpu_kv?ggml_nbytes(l.gpu_kv):0;
+        if(pinned%page!=0 || (l.mapped_kv!=MAP_FAILED && pinned>l.kv_bytes))return false;
+    }
+    const std::string prev_dir=session_dir;
+    session_dir=new_dir;
+    std::array<int,40> new_kv,new_idx;
+    new_kv.fill(-1);
+    new_idx.fill(-1);
+    auto rollback_open=[&](){
+        for(int fd:new_kv)if(fd>=0)close(fd);
+        for(int fd:new_idx)if(fd>=0)close(fd);
+        session_dir=prev_dir;
+    };
+    try{
+        for(size_t i=0;i<layers.size();++i){
+            const auto &l=layers[i];
+            if(l.fd<0)continue;
+            new_kv[i]=open_backing(l,"kv");
+            if(l.index_fd>=0)new_idx[i]=open_backing(l,"index");
+        }
+    }catch(...){
+        rollback_open();
+        return false;
+    }
+    for(size_t i=0;i<layers.size();++i){
+        auto &l=layers[i];
+        if(l.fd<0)continue;
+        if(l.rba){
+            if(l.rba->fetch.valid())l.rba->fetch.get();
+            if(l.rba->position>=0){
+                l.saved_rba.position=l.rba->position;
+                l.saved_rba.ages.assign(l.rba->ages.begin(),l.rba->ages.end());
+            }
+            l.rba.reset();
+        }
+        if(l.io_file){
+            phone_archive_io_release(l.io_file);
+            l.io_file=nullptr;
+            l.io_unavailable=false;
+        }
+        if(getenv("PHONE_HISTORY_UNCACHED_RECORDS") && !getenv("PHONE_RBA_COALESCED_READS")){
+            (void)fcntl(new_kv[i],F_NOCACHE,1);
+            (void)fcntl(new_kv[i],F_RDAHEAD,0);
+        }else if(getenv("PHONE_HISTORY_READV") || getenv("PHONE_RBA_COALESCED_READS")){
+            (void)fcntl(new_kv[i],F_NOCACHE,0);
+            (void)fcntl(new_kv[i],F_RDAHEAD,0);
+        }
+        const size_t pinned=l.gpu_kv?ggml_nbytes(l.gpu_kv):0;
+        if(l.mapped_kv!=MAP_FAILED && pinned<l.kv_bytes){
+            uint8_t *addr=static_cast<uint8_t *>(l.mapped_kv)+pinned;
+            const size_t len=l.kv_bytes-pinned;
+            if(mmap(addr,len,PROT_READ,MAP_SHARED|MAP_FIXED,new_kv[i],off_t(pinned))==MAP_FAILED){
+                rollback_open();
+                throw std::runtime_error("cannot rebind historical KV mapping");
+            }
+            madvise(addr,len,MADV_RANDOM);
+        }
+        close(l.fd);
+        l.fd=new_kv[i];
+        new_kv[i]=-1;
+        if(l.index_fd>=0){
+            close(l.index_fd);
+            l.index_fd=new_idx[i];
+            new_idx[i]=-1;
+        }
+    }
+    return true;
+}

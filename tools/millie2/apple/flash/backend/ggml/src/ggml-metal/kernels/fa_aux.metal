@@ -707,14 +707,20 @@ kernel void phone_archive_gather(device const int *sorted,device const half4 *li
     }
 }
 
+struct phone_rba_moments_cfg {
+    uint tiles;
+    uint score_stride;
+};
 kernel void phone_rba_moments(device const float *scores,device const int *position,device float *out,
-                              constant uint &tiles,uint tile [[threadgroup_position_in_grid]],
+                              constant phone_rba_moments_cfg &cfg,uint2 tg [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]],
                               uint simd [[simdgroup_index_in_threadgroup]]){
-    const uint count=uint(position[0])/4;
+    const uint tile=tg.x,row=tg.y;
+    const uint count=uint(position[row])/4;
+    device const float *row_scores=scores+row*cfg.score_stride;
     float2 sums=0;
     for(uint j=tile*1024+tid;j<min((tile+1)*1024,count);j+=256){
-        const float x=scores[j];sums+=float2(x,x*x);
+        const float x=row_scores[j];sums+=float2(x,x*x);
     }
     sums=simd_sum(sums);
     threadgroup float2 subtotals[8];
@@ -722,7 +728,10 @@ kernel void phone_rba_moments(device const float *scores,device const int *posit
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if(simd==0){
         const float2 full=simd_sum(lane<8?subtotals[lane]:float2(0));
-        if(lane==0){out[tile]=full.x;out[tiles+tile]=full.y;}
+        if(lane==0){
+            device float *row_out=out+row*(2*cfg.tiles);
+            row_out[tile]=full.x;row_out[cfg.tiles+tile]=full.y;
+        }
     }
 }
 struct phone_rba_bonus_cfg {
@@ -776,6 +785,7 @@ kernel void phone_archive_score_q8_impl(device const float *q,device const uchar
         if (block>=cfg[0])return;
     }
     const bool candidates=!full_single && cfg[4]!=0;
+    const device int *row_plan=candidates?(plan+token*cfg[5]):plan;
     // Each SIMD group consumes eight consecutive 132-byte Q8 records.
     // Read those records in contiguous words before the matrix multiplies.
     threadgroup uint tile_words[stage_keys?8*264:1];
@@ -786,16 +796,16 @@ kernel void phone_archive_score_q8_impl(device const float *q,device const uchar
         for(uint w=lane;w<words;w+=32)tile[w]=source[w];
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if(candidates && block+8>uint(plan[1]) && lane<8 && block+lane>=uint(plan[1]) && block+lane<cfg[1])
-        output[block+lane]=-INFINITY;
-    if(candidates && block>=uint(plan[1]))return;
-    const uint B=candidates?uint(plan[1]):cfg[0],qid=lane/4,r=(qid&4)+((lane/2)%4),c=(qid&2)*2+(lane%2)*2;
+    if(candidates && block+8>uint(row_plan[1]) && lane<8 && block+lane>=uint(row_plan[1]) && block+lane<cfg[1])
+        output[token*cfg[1]+block+lane]=-INFINITY;
+    if(candidates && block>=uint(row_plan[1]))return;
+    const uint B=candidates?uint(row_plan[1]):cfg[0],qid=lane/4,r=(qid&4)+((lane/2)%4),c=(qid&2)*2+(lane%2)*2;
     const device uchar *rows[2];
     float scales[2];
     bool archived[2];
     for(uint j=0;j<2;++j){
         uint slot=block+c+j;
-        uint id=slot<B?(candidates?uint(plan[slot+2]):slot):0;
+        uint id=slot<B?(candidates?uint(row_plan[slot+2]):slot):0;
         archived[j]=full_single || id<cfg[0];
         rows[j]=archived[j]?keys+id*132:keys;
         if(stage_keys){
@@ -860,8 +870,8 @@ for(uint j=0;j<2;j++){
  if(full_single){
      if(r==0 && block+c+j<B)output[block+c+j]=total/11.313708498984761f;
  }else if(query_valid && (r==0 || (cfg[8]>=2 && r==4)) && block+c+j<B){
-     const uint id=candidates?uint(plan[2+block+c+j]):block+c+j;
-     output[(token+r/4)*cfg[1]+block+c+j]=id<cfg[0]?total/11.313708498984761f:((const device float*)live)[id-cfg[0]];
+     const uint id=candidates?uint(row_plan[2+block+c+j]):block+c+j;
+     output[(token+r/4)*cfg[1]+block+c+j]=id<cfg[0]?total/11.313708498984761f:((const device float*)live)[token*cfg[9]+id-cfg[0]];
  }
  if(four_queries){
      const float x=max(first_extra.thread_elements()[j]+second_extra.thread_elements()[j],0.f);
@@ -887,8 +897,9 @@ template [[host_name("phone_archive_score_q8_bfloat_staged")]] kernel phone_arch
 template [[host_name("phone_archive_score_q8_bfloat_words")]] kernel phone_archive_score_kernel phone_archive_score_q8_impl<true,false,false,true>;
 #endif
 kernel void phone_rba_active_ids(device const int *plan,device const int *ranks,device int *active,
-                                 uint tid [[thread_position_in_grid]]){
-    active[tid]=plan[2+ranks[tid]];
+                                 constant uint &plan_stride,uint2 tid [[thread_position_in_grid]]){
+    const uint col=tid.x,row=tid.y;
+    active[row*512+col]=plan[row*plan_stride+2+ranks[row*512+col]];
 }
 
 kernel void phone_rba_score_residents(device const int *plan,device const half4 *archive,device const uchar *live,

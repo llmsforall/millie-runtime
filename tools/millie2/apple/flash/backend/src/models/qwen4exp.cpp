@@ -582,7 +582,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     if(getenv("PHONE_HC_DOWN") && hc==4 && (nt<=5 || (nt==8 && getenv("PHONE_NATIVE_EIGHT") && w_down && w_down->type==GGML_TYPE_Q8_0)) && loras->empty() && w_down &&
        (w_down->type==GGML_TYPE_Q4_0 ||
         (nt==1 && getenv("PHONE_BF16_HC_PROJECT") && w_down->type==GGML_TYPE_BF16) ||
-        (getenv("PHONE_Q8_HC_DOWN") && w_down->type==GGML_TYPE_Q8_0 && (nt==1 || nt==4 || nt==8 || (getenv("PHONE_HC_KSPLIT") && (nt==3 || nt==5))))) &&
+        (getenv("PHONE_Q8_HC_DOWN") && w_down->type==GGML_TYPE_Q8_0 && (nt<=5 || nt==8))) &&
        w_down->ne[0]==8192 && w_down->ne[1]==256 && ggml_is_contiguous(w_down) && ggml_is_contiguous(xn) &&
        (!w_inject || (w_inject->type==w_down->type && w_inject->ne[0]==8192 && w_inject->ne[1]==4 && ggml_is_contiguous(w_inject))) &&
        !get_weight_scale(w_down) && !get_input_scale(w_down) && build_hadamard_input(w_down,xn)==xn &&
@@ -641,7 +641,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
         mixed=ggml_custom_4d(ctx0,GGML_TYPE_F32,2048,nt,1,1,inputs,3,cpu,4,nullptr);
         mixed->op_params[10]=8;mixed->op_params[GGML_MAX_OP_PARAMS/4-1]=0x51424843;
     }else if (std::getenv("PHONE_HC_MIX") && (nt<=5 || (nt==8 && getenv("PHONE_NATIVE_EIGHT") && w_up->type==GGML_TYPE_Q8_0)) && hc==4 && n_embd%4==0 && loras->empty() &&
-            (w_up->type==GGML_TYPE_Q4_0 || (getenv("PHONE_Q8_HC_MIX") && w_up->type==GGML_TYPE_Q8_0 && (nt==1 || nt==4 || nt==8 || (getenv("PHONE_HC_ROWS") && (nt==3 || nt==5)))) || (getenv("PHONE_BF16_HC_MIX") && w_up->type==GGML_TYPE_BF16 && nt==1)) && w_up->ne[0]==256 && w_up->ne[1]==4*n_embd &&
+            (w_up->type==GGML_TYPE_Q4_0 || (getenv("PHONE_Q8_HC_MIX") && w_up->type==GGML_TYPE_Q8_0 && (nt<=5 || nt==8)) || (getenv("PHONE_BF16_HC_MIX") && w_up->type==GGML_TYPE_BF16 && nt==1)) && w_up->ne[0]==256 && w_up->ne[1]==4*n_embd &&
             ggml_is_contiguous(w_up) && ggml_is_contiguous(lo) && ggml_is_contiguous(xn) &&
             lo->type==GGML_TYPE_F32 && xn->type==GGML_TYPE_F32) {
         auto cpu=[](ggml_tensor *dst,int ith,int nth,void *) {
@@ -743,7 +743,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     const bool wants_dual=getenv("PHONE_POST_DUAL") && valid_gamma(second_gamma);
     const bool weighted=(getenv("PHONE_POST_GAMMA") || wants_single || wants_dual) && valid_gamma(gamma);
     if ((weighted || getenv("PHONE_POST_RMS")) && cparams.fused_dsv4_hc_post && getenv("PHONE_HC_POST") &&
-        (nt==1 || nt==4) && hc==4 && residual->ne[0]==2048 && residual->ne[3]==1 &&
+        nt<=5 && hc==4 && residual->ne[0]==2048 && residual->ne[3]==1 &&
         block_out->ne[0]==2048 && ggml_nelements(block_out)==2048*nt && ggml_is_contiguous(block_out) &&
         inject && inject->ne[0]==4 && inject->nb[0]==sizeof(float) && inject->nb[1]%4==0 &&
         ggml_is_contiguous(residual) && residual->type==GGML_TYPE_F32 && block_out->type==GGML_TYPE_F32 &&
@@ -1019,8 +1019,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             auto *a=model.layers[il].hc_ffn_down,*b=model.layers[dest_layer].hc_ffn_down;
             auto *inject=model.layers[il].hc_ffn_inject;
             auto usable=[&](ggml_tensor *w,int rows){
-                return w && (w->type==GGML_TYPE_Q4_0 || (getenv("PHONE_Q8_HC_DOWN") && w->type==GGML_TYPE_Q8_0 && (ubatch.n_tokens==1 || ubatch.n_tokens==4 ||
-                    (getenv("PHONE_HC_KSPLIT") && (ubatch.n_tokens==3 || ubatch.n_tokens==5))))) && w->ne[0]==8192 && w->ne[1]==rows &&
+                return w && (w->type==GGML_TYPE_Q4_0 || (getenv("PHONE_Q8_HC_DOWN") && w->type==GGML_TYPE_Q8_0 && ubatch.n_tokens<=5)) && w->ne[0]==8192 && w->ne[1]==rows &&
                        ggml_nrows(w)==rows && ggml_is_contiguous(w) && !get_weight_scale(w) && !get_input_scale(w) &&
                        build_hadamard_input(w,norm_actual)==norm_actual;
             };
@@ -1683,13 +1682,46 @@ static int flash_archive_prefill_chunk(int64_t tokens, int width) {
     return tokens > width && getenv("PHONE_WIDE_ARCHIVE_PREFILL") ? width : 0;
 }
 
+// Merge query-chunk slices in an incremental binary carry tree so wide archive /
+// layerArchive prefill executes O(S log2 S) concat bytes instead of quadratic O(S^2)
+// copies while keeping <= 1x output tensor live in the graph allocator at every step.
+struct phone_concat_tree {
+    ggml_tensor * levels[20] = {};
+    int dim = 1;
+    explicit phone_concat_tree(int d = 1) : dim(d) {}
+    void push(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * slice) {
+        ggml_tensor * cur = slice;
+        for (int lv = 0; lv < 20; ++lv) {
+            if (!levels[lv]) {
+                levels[lv] = cur;
+                return;
+            }
+            cur = ggml_concat(ctx, levels[lv], cur, dim);
+            if (gf) ggml_build_forward_expand(gf, cur);
+            levels[lv] = nullptr;
+        }
+    }
+    ggml_tensor * finish(ggml_context * ctx, ggml_cgraph * gf = nullptr) {
+        ggml_tensor * acc = nullptr;
+        for (int lv = 0; lv < 20; ++lv) {
+            if (!levels[lv]) continue;
+            acc = acc ? ggml_concat(ctx, levels[lv], acc, dim) : levels[lv];
+            if (gf && acc != levels[lv]) ggml_build_forward_expand(gf, acc);
+            levels[lv] = nullptr;
+        }
+        return acc;
+    }
+};
+
 static ggml_tensor *flash_archive_scores(ggml_context *ctx,ggml_tensor *q,ggml_tensor *index,
-        ggml_tensor *weights,ggml_tensor *mask,ggml_tensor *plan=nullptr,ggml_tensor *live=nullptr){
+        ggml_tensor *weights,ggml_tensor *mask,ggml_tensor *plan=nullptr,ggml_tensor *live=nullptr,
+        int64_t max_plan_cols=0){
     if(index->type!=GGML_TYPE_I8)return ggml_lightning_indexer(ctx,q,index,weights,mask);
     const bool appendLive=!plan && live;
     ggml_tensor *inputs[]={q,index,appendLive?live:plan,appendLive?nullptr:live};
     auto metal=[](ggml_tensor*,int,int,void*){GGML_ABORT("packed archive index requires Metal");};
-    const int64_t columns=plan?(flash_history::rba_capacity_blocks()+1):index->ne[2]+(appendLive?live->ne[0]:0);
+    const int64_t plan_cols=max_plan_cols>0?max_plan_cols:(flash_history::rba_capacity_blocks()+1);
+    const int64_t columns=plan?plan_cols:index->ne[2]+(appendLive?live->ne[0]:0);
     auto *score=ggml_custom_4d(ctx,GGML_TYPE_F32,columns,q->ne[2],1,1,inputs,plan?4:appendLive?3:2,metal,1,nullptr);
     score->op_params[8]=appendLive;
     score->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424938;
@@ -1732,15 +1764,10 @@ void llama_model_qwen4exp::graph::begin_rba(const llama_memory_hybrid_idx_contex
         if(getenv("MILLIE_MTP_BATCH_RBA_GPU_MOMENTS")){
             auto metal=[](ggml_tensor*,int,int,void*){GGML_ABORT("Metal RBA moments required");};
             const int64_t tiles=(all->ne[0]+1023)/1024;
-            for(int row=0;row<queries;++row){
-                auto *values=ggml_view_2d(ctx0,all,all->ne[0],1,all->nb[1],row*all->nb[1]);
-                auto *at=ggml_view_1d(ctx0,position,1,row*position->nb[0]);
-                ggml_tensor *args[]={values,at};
-                auto *moments=ggml_custom_4d(ctx0,GGML_TYPE_F32,tiles,2,1,1,args,2,metal,1,nullptr);
-                moments->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424d4d;
-                auto *pair=ggml_reshape_2d(ctx0,ggml_sum_rows(ctx0,moments),2,1);
-                sums=sums?ggml_concat(ctx0,sums,pair,1):pair;
-            }
+            ggml_tensor *args[]={all,position};
+            auto *moments=ggml_custom_4d(ctx0,GGML_TYPE_F32,tiles,2,queries,1,args,2,metal,1,nullptr);
+            moments->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424d4d;
+            sums=ggml_reshape_2d(ctx0,ggml_sum_rows(ctx0,moments),2,queries);
         }
         const int plan_width=flash_history::rba_capacity_blocks()+3;
         ggml_tensor *sources[]={all,position,unbiased,sums};
@@ -1979,21 +2006,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         }
         auto *mask=inp_kpool->archive_mask;
         auto *index=ggml_view_3d(ctx0,hist.pooled,hist.pooled->ne[0],1,flash_history::pools,hist.pooled->nb[1],hist.pooled->nb[2],0);
+        const int64_t max_rba_cols=std::max<int64_t>(512,
+            std::min<int64_t>(flash_history::rba_capacity_blocks()+1,flash_history::pools+n_pool+1));
         if(inp_kpool->batch_rba && rba_admission[il] && index->type==GGML_TYPE_I8){
             auto fallback=[](ggml_tensor *,int,int,void *){GGML_ABORT("Metal speculative RBA ranking required");};
             auto *plans=rba_admission[il];
-            ggml_tensor *selected=nullptr;
-            for(int64_t row=0;row<n_tokens;++row){
-                auto *plan=ggml_view_1d(ctx0,plans,plans->ne[0],row*plans->nb[1]);
-                auto *query=ggml_view_3d(ctx0,q,q->ne[0],q->ne[1],1,q->nb[1],q->nb[2],row*q->nb[2]);
-                auto *live=ggml_view_2d(ctx0,score,score->ne[0],1,score->nb[1],row*score->nb[1]);
-                auto *candidate_scores=flash_archive_scores(ctx0,query,index,weights,nullptr,plan,live);
-                auto *indices=flash_top_blocks(ctx0,candidate_scores,512,true,false);
-                ggml_tensor *inputs[]={plan,indices};
-                auto *active=ggml_custom_4d(ctx0,GGML_TYPE_I32,512,1,1,1,inputs,2,fallback,1,nullptr);
-                active->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424944;
-                selected=selected?ggml_concat(ctx0,selected,active,1):active;
-            }
+            auto *candidate_scores=flash_archive_scores(ctx0,q,index,weights,nullptr,plans,score,max_rba_cols);
+            const bool tile_batch=!getenv("PHONE_RBA_NARROW_GPU") || max_rba_cols<12288;
+            auto *indices=flash_top_blocks(ctx0,candidate_scores,512,true,tile_batch);
+            ggml_tensor *inputs[]={plans,indices};
+            auto *selected=ggml_custom_4d(ctx0,GGML_TYPE_I32,512,n_tokens,1,1,inputs,2,fallback,1,nullptr);
+            selected->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424944;
             inp_kpool->ordered_history=true;
             inp_kpool->top_history=selected;
             return selected;
@@ -2003,9 +2026,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             ggml_tensor *key_args[]={candidate_ids,index,pooled};
             auto fallback=[](ggml_tensor *,int,int,void *){GGML_ABORT("RBA candidate keys require Metal");};
             ggml_tensor *candidate_scores=nullptr;
-            const int score_width=flash_history::rba_capacity_blocks()+1;
+            const int score_width=int(max_rba_cols);
             if(index->type==GGML_TYPE_I8){
-                candidate_scores=flash_archive_scores(ctx0,q,index,weights,nullptr,candidate_ids,score);
+                candidate_scores=flash_archive_scores(ctx0,q,index,weights,nullptr,candidate_ids,score,max_rba_cols);
             }else if(getenv("PHONE_RBA_FUSED_RANK")){
                 ggml_tensor *inputs[]={candidate_ids,index,pooled,q,weights};
                 candidate_scores=ggml_custom_4d(ctx0,GGML_TYPE_F32,score_width,1,1,1,inputs,5,fallback,1,nullptr);
@@ -2019,7 +2042,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             }
             if(getenv("PHONE_RBA_DEVICE_RERANK")){
                 GGML_ASSERT(index->type==GGML_TYPE_I8);
-                auto *indices=flash_top_blocks(ctx0,candidate_scores,512,true,false);
+                auto *indices=flash_top_blocks(ctx0,candidate_scores,512,true,true);
                 ggml_tensor *inputs[]={candidate_ids,indices};
                 auto *active=ggml_custom_4d(ctx0,GGML_TYPE_I32,512,1,1,1,inputs,2,fallback,1,nullptr);
                 active->op_params[GGML_MAX_OP_PARAMS/4-1]=0x52424944;
@@ -2040,7 +2063,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             const int64_t columns=index->ne[2]+liveColumns;
             const int keep=std::min<int64_t>(columns,hparams.indexer_top_k/kpool);
             inp_kpool->ordered_history=getenv("PHONE_HISTORY_ORDERED_RADIX") && columns>128;
-            ggml_tensor *selected=nullptr;
+            phone_concat_tree selected_tree(1);
             for (int64_t start=0;start<n_tokens;start+=queryChunk) {
                 const int64_t count=std::min<int64_t>(n_tokens-start,queryChunk);
                 auto *queries=ggml_view_3d(ctx0,q,q->ne[0],q->ne[1],count,q->nb[1],q->nb[2],start*q->nb[2]);
@@ -2056,8 +2079,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
                 auto *slice=flash_top_blocks(ctx0,archived,keep,inp_kpool->ordered_history,
                     getenv("PHONE_HISTORY_TILED_SELECTION")!=nullptr);
                 ggml_build_forward_expand(gf,slice);
-                selected=selected ? ggml_concat(ctx0,selected,slice,1) : slice;
+                selected_tree.push(ctx0,gf,slice);
             }
+            ggml_tensor *selected=selected_tree.finish(ctx0,gf);
             inp_kpool->top_history=selected;
             return selected;
         }
@@ -2470,6 +2494,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 auto kv=[&](size_t off){return ggml_view_4d(ctx0,bank,k->ne[0],k->ne[1],rows,1,k->nb[1],stride,rows*stride,off);};
                 auto *keys=kv(0);
                 auto *values=kv(4*stride);
+                phone_concat_tree result_tree(1);
                 for(int64_t start=0;start<q->ne[2];start+=queryChunk){
                     const auto count=std::min<int64_t>(queryChunk,q->ne[2]-start);
                     auto *queries=ggml_view_3d(ctx0,q,q->ne[0],q->ne[1],count,q->nb[1],q->nb[2],start*q->nb[2]);
@@ -2477,11 +2502,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                     auto *slice=build_attn_mha(queries,keys,values,mask,nullptr,nullptr,nullptr,nullptr,nullptr,budget,kq_scale,il);
                     if(inp->self_v_rot[il])slice=llama_mul_mat_hadamard(ctx0,slice,inp->self_v_rot[il]);
                     ggml_build_forward_expand(gf,slice);
-                    result=result?ggml_concat(ctx0,result,slice,1):slice;
+                    result_tree.push(ctx0,gf,slice);
                 }
-                return result;
+                return result_tree.finish(ctx0,gf);
             }
         }
+        phone_concat_tree result_tree(1);
         for (int64_t start=0;start<q->ne[2];start+=queryChunk) {
             const int64_t count=std::min<int64_t>(queryChunk,q->ne[2]-start);
             auto rows=[&](ggml_tensor *tensor){
@@ -2490,9 +2516,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             auto *queries=ggml_view_3d(ctx0,q,q->ne[0],q->ne[1],count,q->nb[1],q->nb[2],start*q->nb[2]);
             auto *slice=attendArchive(queries,rows(sel),rows(pools->tail_idxs),rows(pools->pool_mask),true);
             ggml_build_forward_expand(gf,slice);
-            result=result ? ggml_concat(ctx0,result,slice,1) : slice;
+            result_tree.push(ctx0,gf,slice);
         }
-        return result;
+        return result_tree.finish(ctx0,gf);
     }
     if(pools && pools->sparse_rows){
         auto *cur=build_attn_mha(q,k,v,sel,pools->sparse_rows,nullptr,nullptr,nullptr,nullptr,0,kq_scale,il);
@@ -2661,7 +2687,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
-    if(((getenv("PHONE_GQA_GATE") && (n_tokens==1 || n_tokens==4)) || (n_tokens==8 && getenv("PHONE_FUSE_EIGHT"))) && cur->type==GGML_TYPE_F32 && strided_gate->type==GGML_TYPE_F32 &&
+    if(((getenv("PHONE_GQA_GATE") && n_tokens<=5) || (n_tokens==8 && getenv("PHONE_FUSE_EIGHT"))) && cur->type==GGML_TYPE_F32 && strided_gate->type==GGML_TYPE_F32 &&
        ggml_is_contiguous(cur) && strided_gate->nb[0]==4 && n_embd_head%4==0){
         auto cpu=[](ggml_tensor *dst,int ith,int nth,void *){
             auto *a=dst->src[0],*g=dst->src[1];
@@ -2770,7 +2796,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
                 }
             };
             auto packed=model.phone_packed_gates.find(a);
-            bool use_pair=packed!=model.phone_packed_gates.end() && (n_seq_tokens==1 || n_seq_tokens==4);
+            bool use_pair=packed!=model.phone_packed_gates.end() && n_seq_tokens>=1 && n_seq_tokens<=5;
             ggml_tensor *args[]={a,b,cur,dt,aw,use_pair?packed->second:nullptr};
             auto *ba=ggml_custom_4d(ctx0,GGML_TYPE_F32,2*num_v_heads,n_seq_tokens,1,1,args,use_pair?6:5,cpu,1,nullptr);
             ba->op_params[GGML_MAX_OP_PARAMS/4-1]=0x51425342;
@@ -2804,6 +2830,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(state, "state_predelta", il);
 
     ggml_tensor *conv_qkv_mix=nullptr;
+    bool fused_conv=false;
     if(replay_conv){
         auto *history=build_rs(inp,conv_states_all,conv_states_all->ne[0],1);
         auto *indices=inp->rep_cols_r->ne[0]==3?inp->rep_cols_r:inp->rep_cols_p;
@@ -2866,18 +2893,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         memcpy(conv_qkv_mix->op_params+9,&hparams.f_norm_rms_eps,4);
         conv_qkv_mix->op_params[GGML_MAX_OP_PARAMS/4-1]=0x51424353;
     }else{
-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
-    cb(conv_output_proper, "conv_output_raw", il);
-
-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
-    cb(conv_output_silu, "conv_output_silu", il);
-
-    conv_qkv_mix = conv_output_silu;
-    }
-    const bool fused_conv=!direct_conv && !replay_conv && getenv("PHONE_CONV_QK") && n_seqs==1 &&
-        (n_seq_tokens<=5 || (n_seq_tokens==8 && getenv("PHONE_EIGHT_ROW_NORMS"))) && head_k_dim==128 &&
+    const bool is_replay_transpose = n_seq_tokens>8 && conv_input && conv_input->op==GGML_OP_CONT &&
+        conv_input->src[0] && conv_input->src[0]->op==GGML_OP_TRANSPOSE &&
+        conv_input->src[0]->nb[1]==sizeof(float) &&
+        conv_input->src[0]->nb[0]==size_t(conv_channels)*sizeof(float);
+    fused_conv=!direct_conv && !replay_conv && getenv("PHONE_CONV_QK") && n_seqs==1 &&
+        (n_seq_tokens<=5 || (n_seq_tokens==8 && getenv("PHONE_EIGHT_ROW_NORMS")) || n_seq_tokens>8) && head_k_dim==128 &&
         head_v_dim==128 && conv_kernel_size==4 && conv_input->type==GGML_TYPE_F32 &&
-        conv_kernel->type==GGML_TYPE_F32 && conv_input->nb[0]==4 && ggml_is_contiguous(conv_kernel);
+        conv_kernel->type==GGML_TYPE_F32 && (conv_input->nb[0]==4 || is_replay_transpose) && ggml_is_contiguous(conv_kernel);
     if(fused_conv){
         auto cpu=[](ggml_tensor *dst,int ith,int nth,void*){
             auto *input=dst->src[0];auto *kernel=(const float*)dst->src[1]->data;auto *out=(float*)dst->data;
@@ -2899,9 +2922,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
         // Replay already owns the channels-first [history|new] buffer used
         // for rollback. Read its transpose view directly in the Metal kernel.
-        if(getenv("PHONE_CONV_VIEW") && n_seq_tokens==4 && conv_input->op==GGML_OP_CONT &&
+        if(is_replay_transpose || (getenv("PHONE_CONV_VIEW") && n_seq_tokens==4 && conv_input->op==GGML_OP_CONT &&
            conv_input->src[0] && conv_input->src[0]->op==GGML_OP_TRANSPOSE && conv_input->src[0]->nb[1]==sizeof(float) &&
-           conv_input->src[0]->nb[0]==size_t(conv_channels)*sizeof(float)){
+           conv_input->src[0]->nb[0]==size_t(conv_channels)*sizeof(float))){
             conv_input=conv_input->src[0];
         }
         ggml_tensor *args[]={conv_input,conv_kernel};
@@ -2909,6 +2932,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         conv_qkv_mix->op_params[8]=2*num_k_heads;
         memcpy(conv_qkv_mix->op_params+9,&hparams.f_norm_rms_eps,4);
         conv_qkv_mix->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]=0x51424351;
+    }else{
+        ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+        cb(conv_output_proper, "conv_output_raw", il);
+
+        ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+        cb(conv_output_silu, "conv_output_silu", il);
+
+        conv_qkv_mix = conv_output_silu;
+    }
     }
 
     int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, conv_channels);
@@ -3014,7 +3046,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         auto *g=model.layers[il].ffn_gate_shexp,*u=model.layers[il].ffn_up_shexp;
         auto *down=model.layers[il].ffn_down_shexp,*score=model.layers[il].ffn_gate_inp_shexp;
         const char *pair_width=getenv("PHONE_SHARED_PAIR_WIDTH");
-        if(getenv("PHONE_SHARED_PAIR") && (!pair_width || cur->ne[1]==atoi(pair_width)) && (cur->ne[1]==1 || cur->ne[1]==4) && cur->type==GGML_TYPE_F32 &&
+        if(getenv("PHONE_SHARED_PAIR") && (!pair_width || cur->ne[1]==atoi(pair_width)) && cur->ne[1]<=5 && cur->type==GGML_TYPE_F32 &&
            loras->empty() && g && u && down && score && g->type==GGML_TYPE_Q4_0 && u->type==g->type && down->type==g->type &&
            score->type==GGML_TYPE_F32 && ggml_nelements(score)==2048 && g->ne[0]==2048 && g->ne[1]==512 &&
            ggml_are_same_shape(g,u) && down->ne[0]==512 && down->ne[1]==2048 && ggml_is_contiguous(cur) &&
@@ -3073,7 +3105,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
                 cb(out,"ffn_shexp_gated",il);return out;
             }
         }
-        if((getenv("PHONE_SHARED_GLU") || (getenv("PHONE_SHARED_GLU_FOUR") && cur->ne[1]==4 && g && g->ne[1]==512)) && cur->ne[1]<=5 && loras->empty() && cur->type==GGML_TYPE_F32 &&
+        if((getenv("PHONE_SHARED_GLU") || (getenv("PHONE_SHARED_GLU_FOUR") && cur->ne[1]>=2 && cur->ne[1]<=5 && g && g->ne[1]==512)) && cur->ne[1]<=5 && loras->empty() && cur->type==GGML_TYPE_F32 &&
            ggml_is_contiguous(cur) && g && u && ggml_are_same_shape(g,u) && g->type==GGML_TYPE_Q4_0 && u->type==g->type &&
            g->ne[0]==2048 && g->ne[1]%4==0 && ggml_is_contiguous(g) && ggml_is_contiguous(u) && hparams.swiglu_clamp_shexp[il]<=1e-6f &&
            !get_weight_scale(g) && !get_weight_scale(u) && !get_input_scale(g) && !get_input_scale(u) &&
@@ -3214,39 +3246,119 @@ static void qwen4exp_ple_rows(const llama_hparams & hparams, llama_token token, 
 }
 
 #ifdef __APPLE__
-// Reads the PLE rows of a whole prompt in the background, in position order, while the
-// seed experts load and earlier batches run. A batch then waits only for its own rows.
+// Bounded rolling background PLE prefetcher (<= 8,192 tokens = 5.24 MB ring buffer) so
+// both live prefill and multi-window layerArchive prefill (33.6K..1M) stream PLE rows
+// asynchronously in the background while Metal executes earlier batches/windows.
 namespace {
 struct ple_prefetch {
+    static constexpr int64_t kRingCap = 8192;
+
     std::mutex lock;
     std::condition_variable ready;
+    std::condition_variable space;
     std::thread worker;
     std::atomic<bool> stop{false};
     const llama_model * model = nullptr;
-    int64_t first = 0, count = 0, done = 0, heads = 0;
+    int64_t first = 0, count = 0, done = 0, consumed = 0, ring_cap = 0, heads = 0, tok_base = 0;
     size_t row_bytes = 0;
     bool failed = false;
+    std::vector<int32_t> tokens;
     std::vector<int32_t> idx;
     std::vector<uint8_t> rows;
 
     ~ple_prefetch() { cancel(); }
 
     void cancel() {
-        stop = true;
+        {
+            std::lock_guard<std::mutex> hold(lock);
+            stop.store(true, std::memory_order_relaxed);
+        }
+        space.notify_all();
         if (worker.joinable()) worker.join();
-        stop = false;
         std::lock_guard<std::mutex> hold(lock);
-        model = nullptr; count = done = 0; failed = false;
-        idx.clear(); rows.clear();
+        stop.store(false, std::memory_order_relaxed);
+        model = nullptr;
+        first = count = done = consumed = ring_cap = heads = tok_base = 0;
+        row_bytes = 0;
+        failed = false;
+        std::vector<int32_t>().swap(tokens);
+        std::vector<int32_t>().swap(idx);
+        std::vector<uint8_t>().swap(rows);
     }
-    // The row of token position pos and head h when the prefetch holds it under the same index.
-    const uint8_t * row(const llama_model & m, int64_t pos, int64_t h, int32_t index) {
-        if (model != &m || pos < first || pos >= first + count) return nullptr;
-        const int64_t j = pos - first;
+
+    void copy_batch(const llama_model & m, const llama_pos * pos_arr, int64_t n_tokens,
+                    const int32_t * want_idx, uint8_t * dst_raw,
+                    std::vector<int32_t> & missing_rows, std::vector<size_t> & missing_at) {
         std::unique_lock<std::mutex> hold(lock);
-        ready.wait(hold, [&] { return done > j || failed; });
-        if (failed || idx[j*heads + h] != index) return nullptr;
-        return rows.data() + (j*heads + h)*row_bytes;
+        if (model != &m || count <= 0 || ring_cap <= 0 || !pos_arr) {
+            const int64_t h_cnt = m.hparams.ple_n_heads;
+            hold.unlock();
+            for (int64_t i = 0; i < n_tokens * h_cnt; ++i) {
+                missing_rows.push_back(want_idx[i]);
+                missing_at.push_back(size_t(i));
+            }
+            return;
+        }
+        int64_t max_retired = consumed;
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const int64_t j = int64_t(pos_arr[i]) - first;
+            if (j < consumed || j >= count) {
+                for (int64_t h = 0; h < heads; ++h) {
+                    const size_t at = size_t(i * heads + h);
+                    missing_rows.push_back(want_idx[at]);
+                    missing_at.push_back(at);
+                }
+                continue;
+            }
+            if (j >= consumed + ring_cap) {
+                consumed = j - ring_cap + 1;
+                max_retired = std::max(max_retired, consumed);
+                space.notify_one();
+            }
+            if (done <= j && !failed) {
+                const int64_t last_j = int64_t(pos_arr[n_tokens - 1]) - first + 1;
+                const int64_t wait_for = std::max(j + 1, std::min({count, consumed + ring_cap, last_j}));
+                ready.wait(hold, [&] { return done >= wait_for || failed; });
+            }
+            const int64_t slot = j % ring_cap;
+            if (!failed) {
+                const int32_t * got = idx.data() + slot * heads;
+                const int32_t * want = want_idx + i * heads;
+                bool all_match = true;
+                for (int64_t h = 0; h < heads; ++h) {
+                    if (got[h] != want[h]) { all_match = false; break; }
+                }
+                if (all_match) {
+                    memcpy(dst_raw + size_t(i * heads) * row_bytes,
+                           rows.data() + size_t(slot * heads) * row_bytes,
+                           size_t(heads) * row_bytes);
+                } else {
+                    for (int64_t h = 0; h < heads; ++h) {
+                        const size_t at = size_t(i * heads + h);
+                        if (got[h] == want[h]) {
+                            memcpy(dst_raw + at * row_bytes,
+                                   rows.data() + size_t(slot * heads + h) * row_bytes,
+                                   row_bytes);
+                        } else {
+                            missing_rows.push_back(want[h]);
+                            missing_at.push_back(at);
+                        }
+                    }
+                }
+            } else {
+                for (int64_t h = 0; h < heads; ++h) {
+                    const size_t at = size_t(i * heads + h);
+                    missing_rows.push_back(want_idx[at]);
+                    missing_at.push_back(at);
+                }
+            }
+            max_retired = std::max(max_retired, j + 1);
+        }
+        if (max_retired > consumed) {
+            consumed = max_retired;
+            hold.unlock();
+            space.notify_one();
+        }
     }
 };
 ple_prefetch & ple_prefetcher() {
@@ -3264,28 +3376,48 @@ extern "C" void millie_flash_prefetch_ple(const llama_model * model, const int32
     const ggml_tensor * table = model->per_layer_tok_embd;
     if (!table || !table->data || hparams.ple_n_heads <= 0 || first >= n_ids) return;
     const int64_t heads = hparams.ple_n_heads;
+    const int64_t n_prev = std::max<int64_t>(2, int64_t(hparams.ple_ngram_size) - 1);
+    const int64_t tok_base = std::max<int64_t>(0, int64_t(first) - n_prev);
     state.model = model;
     state.first = first;
     state.count = n_ids - first;
+    state.done = 0;
+    state.consumed = 0;
+    state.ring_cap = std::min<int64_t>(state.count, ple_prefetch::kRingCap);
     state.heads = heads;
+    state.tok_base = tok_base;
     state.row_bytes = ggml_row_size(table->type, table->ne[0]);
-    state.idx.resize(state.count*heads);
-    for (int64_t j = 0; j < state.count; ++j) {
-        const int64_t pos = first + j;
-        qwen4exp_ple_rows(hparams, ids[pos], [&](int64_t s) { return pos - s >= 0 ? ids[pos - s] : LLAMA_TOKEN_NULL; },
-                          state.idx.data() + j*heads);
-    }
-    state.rows.resize(state.idx.size()*state.row_bytes);
-    state.worker = std::thread([&state, table] {
+    state.tokens.assign(ids + tok_base, ids + n_ids);
+    state.idx.resize(state.ring_cap * heads);
+    state.rows.resize(state.idx.size() * state.row_bytes);
+    state.worker = std::thread([&state, table, &hparams] {
         constexpr int64_t chunk = 128;
-        for (int64_t start = 0; start < state.count && !state.stop; start += chunk) {
-            const int64_t n = std::min(chunk, state.count - start);
-            const bool ok = phone_gather_rows(table->data, table->nb[1], state.row_bytes, state.idx.data() + start*state.heads,
-                                              n*state.heads, state.rows.data() + start*state.heads*state.row_bytes);
-            std::lock_guard<std::mutex> hold(state.lock);
-            if (!ok) { state.failed = true; state.ready.notify_all(); return; }
-            state.done = start + n;
+        for (int64_t start = 0; start < state.count; ) {
+            const int64_t slot = start % state.ring_cap;
+            const int64_t n = std::min({chunk, state.count - start, state.ring_cap - slot});
+            {
+                std::unique_lock<std::mutex> hold(state.lock);
+                state.space.wait(hold, [&] {
+                    return state.stop.load(std::memory_order_relaxed) || (start + n - state.consumed <= state.ring_cap);
+                });
+                if (state.stop.load(std::memory_order_relaxed)) return;
+            }
+            int32_t * dst_idx = state.idx.data() + slot * state.heads;
+            for (int64_t k = 0; k < n; ++k) {
+                const int64_t pos = state.first + start + k;
+                qwen4exp_ple_rows(hparams, state.tokens[pos - state.tok_base],
+                                  [&](int64_t s) { return pos - s >= state.tok_base ? state.tokens[pos - s - state.tok_base] : LLAMA_TOKEN_NULL; },
+                                  dst_idx + k * state.heads);
+            }
+            const bool ok = phone_gather_rows(table->data, table->nb[1], state.row_bytes, dst_idx,
+                                              n * state.heads, state.rows.data() + size_t(slot * state.heads) * state.row_bytes);
+            {
+                std::lock_guard<std::mutex> hold(state.lock);
+                if (!ok) { state.failed = true; state.ready.notify_all(); return; }
+                state.done = start + n;
+            }
             state.ready.notify_all();
+            start += n;
         }
     });
 }
@@ -3294,7 +3426,8 @@ extern "C" void millie_flash_prefetch_ple(const llama_model * model, const int32
 extern "C" void millie_flash_wait_ple(int count) {
     auto & state = ple_prefetcher();
     std::unique_lock<std::mutex> hold(state.lock);
-    state.ready.wait(hold, [&] { return state.failed || state.done >= std::min<int64_t>(count, state.count); });
+    const int64_t limit = std::min<int64_t>({int64_t(count), state.count, state.consumed + state.ring_cap});
+    state.ready.wait(hold, [&] { return state.failed || state.done >= limit; });
 }
 #endif
 
@@ -3344,14 +3477,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         raw_rows.resize(row_bytes*idx.size());
         std::vector<int32_t> missing_rows;
         std::vector<size_t> missing_at;
-        auto &prefetched=ple_prefetcher();
-        for(int64_t i=0;i<n_tokens;++i){
-            for(int64_t h=0;h<n_heads;++h){
-                const size_t at=i*n_heads+h;
-                if(const uint8_t *row=prefetched.row(model,ubatch->pos[i],h,idx[at]))memcpy(raw_rows.data()+at*row_bytes,row,row_bytes);
-                else{missing_rows.push_back(idx[at]);missing_at.push_back(at);}
-            }
-        }
+        ple_prefetcher().copy_batch(model,ubatch->pos,n_tokens,idx.data(),raw_rows.data(),missing_rows,missing_at);
         std::vector<uint8_t> fetched(missing_rows.size()*row_bytes);
         if(missing_rows.empty() || phone_gather_rows(table->data,table->nb[1],row_bytes,missing_rows.data(),missing_rows.size(),fetched.data())){
             for(size_t k=0;k<missing_at.size();++k)memcpy(raw_rows.data()+missing_at[k]*row_bytes,fetched.data()+k*row_bytes,row_bytes);
@@ -3381,20 +3507,58 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             const auto *src=read_rows?read_rows+i*row_bytes:(const char *)table->data+idx[i]*table->nb[1];
             if(q2) {
                 const auto *codes=reinterpret_cast<const uint8_t *>(src);
+                float *dst_row=row_values.data()+i*dim;
+#if defined(__aarch64__)
+                const uint8x8_t m3=vdup_n_u8(3);
+                const float32x4_t v_off=vdupq_n_f32(-1.5f);
+                for(size_t group=0;group<4;++group) {
+                    ggml_fp16_t half;memcpy(&half,src+32+2*group,2);
+                    const float32x4_t v_scale=vdupq_n_f32(ggml_fp16_to_fp32(half));
+                    const uint8x8_t raw=vld1_u8(codes+8*group);
+                    const uint8x8_t c0=vand_u8(raw,m3);
+                    const uint8x8_t c1=vand_u8(vshr_n_u8(raw,2),m3);
+                    const uint8x8_t c2=vand_u8(vshr_n_u8(raw,4),m3);
+                    const uint8x8_t c3=vshr_n_u8(raw,6);
+                    const uint8x8x2_t z01=vzip_u8(c0,c1);
+                    const uint8x8x2_t z23=vzip_u8(c2,c3);
+                    const uint16x4x2_t q0=vzip_u16(vreinterpret_u16_u8(z01.val[0]),vreinterpret_u16_u8(z23.val[0]));
+                    const uint16x4x2_t q1=vzip_u16(vreinterpret_u16_u8(z01.val[1]),vreinterpret_u16_u8(z23.val[1]));
+                    auto store8=[&](float *out,uint8x8_t blk){
+                        const uint16x8_t u16=vmovl_u8(blk);
+                        const float32x4_t f0=vmulq_f32(vaddq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16))),v_off),v_scale);
+                        const float32x4_t f1=vmulq_f32(vaddq_f32(vcvtq_f32_u32(vmovl_high_u16(u16)),v_off),v_scale);
+                        vst1q_f32(out,f0);
+                        vst1q_f32(out+4,f1);
+                    };
+                    float *g_out=dst_row+32*group;
+                    store8(g_out+ 0,vreinterpret_u8_u16(q0.val[0]));
+                    store8(g_out+ 8,vreinterpret_u8_u16(q0.val[1]));
+                    store8(g_out+16,vreinterpret_u8_u16(q1.val[0]));
+                    store8(g_out+24,vreinterpret_u8_u16(q1.val[1]));
+                }
+#else
                 for(size_t group=0;group<4;++group) {
                     ggml_fp16_t half;memcpy(&half,src+32+2*group,2);
                     float scale=ggml_fp16_to_fp32(half);
                     for(size_t j=0;j<32;++j) {
                         size_t col=group*32+j;
-                        row_values[i*dim+col]=(((codes[col/4]>>(2*(col%4)))&3)-1.5f)*scale;
+                        dst_row[col]=(((codes[col/4]>>(2*(col%4)))&3)-1.5f)*scale;
                     }
                 }
+#endif
             } else convert(src,row_values.data()+dim*i,dim);
         };
 #ifdef __APPLE__
-        if(std::getenv("PHONE_PLE_PARALLEL")){
-            dispatch_apply_f(idx.size(),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&fetch,
-                [](void *f,size_t i){(*static_cast<decltype(fetch)*>(f))(i);});
+        if(idx.size()>=1024 || std::getenv("PHONE_PLE_PARALLEL")){
+            constexpr size_t lanes=4;
+            struct unpack_ctx { const decltype(fetch) * fn; size_t total; };
+            unpack_ctx uctx{&fetch, idx.size()};
+            dispatch_apply_f(lanes,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&uctx,
+                [](void *p,size_t lane){
+                    const auto &c=*static_cast<const unpack_ctx *>(p);
+                    const size_t b0=(c.total*lane)/lanes, b1=(c.total*(lane+1))/lanes;
+                    for(size_t i=b0;i<b1;++i)(*c.fn)(i);
+                });
         }else
 #endif
         for(size_t i=0;i<idx.size();++i)fetch(i);
@@ -3507,7 +3671,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     normalized = ggml_reshape_2d(ctx0, normalized, hc_dim, n_tokens);
 
     auto *gamma=model.layers[il].ple_norm_conv;
-    if(((getenv("PHONE_PLE_PREP") && (n_tokens==1 || n_tokens==4)) || (n_tokens==8 && getenv("PHONE_FUSE_EIGHT"))) && n_embd==2048 && hc==4 &&
+    if(((getenv("PHONE_PLE_PREP") && n_tokens<=5) || (n_tokens==8 && getenv("PHONE_FUSE_EIGHT"))) && n_embd==2048 && hc==4 &&
        key->type==GGML_TYPE_F32 && query->type==GGML_TYPE_F32 && value->type==GGML_TYPE_F32 &&
        gamma->type==GGML_TYPE_F32 && ggml_nelements(gamma)==hc_dim && ggml_is_contiguous(gamma) &&
        ggml_is_contiguous(key) && ggml_is_contiguous(query) && ggml_is_contiguous(value)){

@@ -3491,12 +3491,21 @@ kernel void phone_q8_paired_hcd(device const block_q8_0 *actual,device const flo
                                      next?out+260*positions:out,next?row-260:row,lane,simd,partial);
 }
 template [[host_name("phone_q8_pair_down_1")]] kernel decltype(phone_q8_paired_hcd<1>) phone_q8_paired_hcd<1>;
+template [[host_name("phone_q8_pair_down_2")]] kernel decltype(phone_q8_paired_hcd<2>) phone_q8_paired_hcd<2>;
+template [[host_name("phone_q8_pair_down_3")]] kernel decltype(phone_q8_paired_hcd<3>) phone_q8_paired_hcd<3>;
 template [[host_name("phone_q8_pair_down_4")]] kernel decltype(phone_q8_paired_hcd<4>) phone_q8_paired_hcd<4>;
+template [[host_name("phone_q8_pair_down_5")]] kernel decltype(phone_q8_paired_hcd<5>) phone_q8_paired_hcd<5>;
 typedef decltype(phone_q8_hc_down<1,4,8>) phone_q8_hc_down_t;
 template [[host_name("phone_q8_hcd_one")]] kernel phone_q8_hc_down_t phone_q8_hc_down<1,4,8>;
 template [[host_name("phone_q8_hcd_one_wide")]] kernel phone_q8_hc_down_t phone_q8_hc_down<1,2,4>;
+template [[host_name("phone_q8_hcd_two")]] kernel phone_q8_hc_down_t phone_q8_hc_down<2,4,8>;
+template [[host_name("phone_q8_hcd_two_wide")]] kernel phone_q8_hc_down_t phone_q8_hc_down<2,2,4>;
+template [[host_name("phone_q8_hcd_three")]] kernel phone_q8_hc_down_t phone_q8_hc_down<3,4,8>;
+template [[host_name("phone_q8_hcd_three_wide")]] kernel phone_q8_hc_down_t phone_q8_hc_down<3,2,4>;
 template [[host_name("phone_q8_hcd_four")]] kernel phone_q8_hc_down_t phone_q8_hc_down<4,4,8>;
 template [[host_name("phone_q8_hcd_four_wide")]] kernel phone_q8_hc_down_t phone_q8_hc_down<4,2,4>;
+template [[host_name("phone_q8_hcd_five")]] kernel phone_q8_hc_down_t phone_q8_hc_down<5,4,8>;
+template [[host_name("phone_q8_hcd_five_wide")]] kernel phone_q8_hc_down_t phone_q8_hc_down<5,2,4>;
 template [[host_name("phone_q8_hcd_eight")]] kernel phone_q8_hc_down_t phone_q8_hc_down<8,2,4>;
 template<int nt>
 kernel void phone_q8_register_down(device const block_q8_0 *down,device const float4 *x,
@@ -3560,12 +3569,18 @@ kernel void phone_q8_hc_mix(device const block_q8_0 *weights,device const float4
 }
 typedef decltype(phone_q8_hc_mix<1>) phone_q8_hc_mix_t;
 template [[host_name("phone_q8_hc_one")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<1>;
+template [[host_name("phone_q8_hc_two")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<2>;
+template [[host_name("phone_q8_hc_three")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<3>;
 template [[host_name("phone_q8_hc_four")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<4>;
+template [[host_name("phone_q8_hc_five")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<5>;
 template [[host_name("phone_q8_hc_eight")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<8>;
 template [[host_name("phone_q8_hc_lane_one")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<1,true>;
 template [[host_name("phone_q8_hc_lane_four")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<4,true>;
 template [[host_name("phone_q8_cached_mix_1")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<1,false,true>;
+template [[host_name("phone_q8_cached_mix_2")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<2,false,true>;
+template [[host_name("phone_q8_cached_mix_3")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<3,false,true>;
 template [[host_name("phone_q8_cached_mix_4")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<4,false,true>;
+template [[host_name("phone_q8_cached_mix_5")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<5,false,true>;
 template [[host_name("phone_q8_cached_mix_8")]] kernel phone_q8_hc_mix_t phone_q8_hc_mix<8,false,true>;
 template<int nt,int streams,int block_lanes>
 kernel void q8_up_split(device const block_q8_0 *weights,device const float4 *inputs,
@@ -4986,12 +5001,13 @@ kernel void phone_shared_pair(device const uchar *g,device const uchar *u,device
         device float *out,constant uint *cfg,uint tile[[threadgroup_position_in_grid]],ushort lane[[thread_index_in_simdgroup]],
         ushort sg[[simdgroup_index_in_threadgroup]]){
     if(tile==64){
-        if(sg>=NT)return;
-        const device float4 *v=(const device float4 *)(x+2048*sg);float a=0;
-        for(uint k=lane;k<512;k+=32)a+=dot(score[k],v[k]);
-        a=simd_sum(a);if(!lane)out[NT*512+sg]=1.f/(1.f+exp(-a));
+        for(uint t=sg;t<NT;t+=4){
+            const device float4 *v=(const device float4 *)(x+2048*t);float a=0;
+            for(uint k=lane;k<512;k+=32)a+=dot(score[k],v[k]);
+            a=simd_sum(a);if(!lane)out[NT*512+t]=1.f/(1.f+exp(-a));
+        }
     }else{
-        constexpr uint routes=(8u<<6)|(16u<<12)|(24u<<18);
+        constexpr uint routes=(8u<<6)|(16u<<12)|(24u<<18)|(32u<<24);
         phone_gate_group_calc<NT,2,4,float4,true>(g,u,x,out,cfg,routes,(tile*4+sg)*2,lane);
     }
 }
@@ -5079,26 +5095,44 @@ template<int NT,int WIDTH>
 kernel void phone_shared_pair_down(device const uchar *w,device const float *x,device float *out,
         constant uint *cfg,uint tile[[threadgroup_position_in_grid]],ushort lane[[thread_index_in_simdgroup]],
         ushort sg[[simdgroup_index_in_threadgroup]]){
-    constexpr uint routes=(8u<<6)|(16u<<12)|(24u<<18);
+    constexpr uint routes=(8u<<6)|(16u<<12)|(24u<<18)|(32u<<24);
     const uint row=(tile*4+sg)*(32/WIDTH)+lane/WIDTH;
     phone_warp_down_calc<NT,WIDTH>(w,x,out,cfg,routes,row,lane,x+512*NT);
 }
 typedef decltype(phone_shared_pair<1>) phone_shared_pair_t;
 typedef decltype(phone_shared_pair_down<1,8>) phone_shared_pair_down_t;
 template [[host_name("phone_shared_pair_1")]] kernel phone_shared_pair_t phone_shared_pair<1>;
+template [[host_name("phone_shared_pair_2")]] kernel phone_shared_pair_t phone_shared_pair<2>;
+template [[host_name("phone_shared_pair_3")]] kernel phone_shared_pair_t phone_shared_pair<3>;
 template [[host_name("phone_shared_pair_4")]] kernel phone_shared_pair_t phone_shared_pair<4>;
+template [[host_name("phone_shared_pair_5")]] kernel phone_shared_pair_t phone_shared_pair<5>;
 template [[host_name("phone_shared_pair_down_1_8")]] kernel phone_shared_pair_down_t phone_shared_pair_down<1,8>;
 template [[host_name("phone_shared_pair_down_1_16")]] kernel phone_shared_pair_down_t phone_shared_pair_down<1,16>;
 template [[host_name("phone_shared_pair_down_1_32")]] kernel phone_shared_pair_down_t phone_shared_pair_down<1,32>;
+template [[host_name("phone_shared_pair_down_2_8")]] kernel phone_shared_pair_down_t phone_shared_pair_down<2,8>;
+template [[host_name("phone_shared_pair_down_2_16")]] kernel phone_shared_pair_down_t phone_shared_pair_down<2,16>;
+template [[host_name("phone_shared_pair_down_2_32")]] kernel phone_shared_pair_down_t phone_shared_pair_down<2,32>;
+template [[host_name("phone_shared_pair_down_3_8")]] kernel phone_shared_pair_down_t phone_shared_pair_down<3,8>;
+template [[host_name("phone_shared_pair_down_3_16")]] kernel phone_shared_pair_down_t phone_shared_pair_down<3,16>;
+template [[host_name("phone_shared_pair_down_3_32")]] kernel phone_shared_pair_down_t phone_shared_pair_down<3,32>;
 template [[host_name("phone_shared_pair_down_4_8")]] kernel phone_shared_pair_down_t phone_shared_pair_down<4,8>;
 template [[host_name("phone_shared_pair_down_4_16")]] kernel phone_shared_pair_down_t phone_shared_pair_down<4,16>;
 template [[host_name("phone_shared_pair_down_4_32")]] kernel phone_shared_pair_down_t phone_shared_pair_down<4,32>;
-kernel void phone_shared_glu_four(device const uchar *gate,device const uchar *up,device const float *x,
+template [[host_name("phone_shared_pair_down_5_8")]] kernel phone_shared_pair_down_t phone_shared_pair_down<5,8>;
+template [[host_name("phone_shared_pair_down_5_16")]] kernel phone_shared_pair_down_t phone_shared_pair_down<5,16>;
+template [[host_name("phone_shared_pair_down_5_32")]] kernel phone_shared_pair_down_t phone_shared_pair_down<5,32>;
+template<int NT>
+kernel void phone_shared_glu_batch(device const uchar *gate,device const uchar *up,device const float *x,
         device float *out,constant uint *cfg,
         uint tile[[threadgroup_position_in_grid]],ushort lane[[thread_index_in_simdgroup]],ushort sg[[simdgroup_index_in_threadgroup]]){
-    constexpr uint tokens=(8u<<6)|(16u<<12)|(24u<<18);
-    phone_gate_group_calc<4,2,4,float4,true>(gate,up,x,out,cfg,tokens,(tile*4+sg)*2,lane);
+    constexpr uint tokens=(8u<<6)|(16u<<12)|(24u<<18)|(32u<<24);
+    phone_gate_group_calc<NT,2,4,float4,true>(gate,up,x,out,cfg,tokens,(tile*4+sg)*2,lane);
 }
+typedef decltype(phone_shared_glu_batch<4>) phone_shared_glu_batch_t;
+template [[host_name("phone_shared_glu_two")]] kernel phone_shared_glu_batch_t phone_shared_glu_batch<2>;
+template [[host_name("phone_shared_glu_three")]] kernel phone_shared_glu_batch_t phone_shared_glu_batch<3>;
+template [[host_name("phone_shared_glu_four")]] kernel phone_shared_glu_batch_t phone_shared_glu_batch<4>;
+template [[host_name("phone_shared_glu_five")]] kernel phone_shared_glu_batch_t phone_shared_glu_batch<5>;
 kernel void phone_shared_glu(device const block_q4_0 *g,device const block_q4_0 *u,device const float *x,
         device float *out,constant uint &width,uint2 tile[[threadgroup_position_in_grid]],ushort lane[[thread_index_in_simdgroup]],ushort sg[[simdgroup_index_in_threadgroup]]){
     uint row=tile.x*4+sg,part=(lane%2)*8;
@@ -5134,6 +5168,37 @@ kernel void phone_ssm_gates(device const block_q4_0 *a,device const block_q4_0 *
         out[(s[2]+tile.y)*s[1]+h]=(ga>20.f?ga:log(1.f+exp(ga)))*aw[h];
     }
 }
+template<int NT>
+kernel void phone_ssm_gates_batch(device const block_q4_0 *a,device const block_q4_0 *b,device const float *x,
+        device const float *dt,device const float *aw,device float *out,constant uint *s,
+        uint tile[[threadgroup_position_in_grid]],ushort lane[[thread_index_in_simdgroup]],ushort sg[[simdgroup_index_in_threadgroup]]){
+    const uint h=tile*4+sg,nb=s[0]/32,part=(lane%2)*8;
+    float sa[NT]={},sb[NT]={};
+    for(uint k=lane/2;k<nb;k+=16){
+        const device block_q4_0 *ak=a+h*nb+k,*bk=b+h*nb+k;
+        FOR_UNROLL(int t=0;t<NT;++t){
+            device const float *v=x+uint(t)*s[0]+k*32+part;float yl[16],sl=0,sh=0;
+            FOR_UNROLL(short j=0;j<8;j+=2){
+                sl+=v[j]+v[j+1];sh+=v[j+16]+v[j+17];
+                yl[j]=v[j];yl[j+1]=v[j+1]/256.f;yl[j+8]=v[j+16]/16.f;yl[j+9]=v[j+17]/4096.f;
+            }
+            sa[t]+=block_q_n_dot_y(ak,sl+sh,yl,part);sb[t]+=block_q_n_dot_y(bk,sl+sh,yl,part);
+        }
+    }
+    const float dth=dt[h],awh=aw[h];
+    FOR_UNROLL(int t=0;t<NT;++t){
+        float ga=simd_sum(sa[t])+dth,be=simd_sum(sb[t]);
+        if(!lane){
+            out[uint(t)*s[1]+h]=1.f/(1.f+exp(-be));
+            out[(s[2]+uint(t))*s[1]+h]=(ga>20.f?ga:log(1.f+exp(ga)))*awh;
+        }
+    }
+}
+typedef decltype(phone_ssm_gates_batch<4>) phone_ssm_gates_batch_t;
+template [[host_name("phone_ssm_gates_batch_2")]] kernel phone_ssm_gates_batch_t phone_ssm_gates_batch<2>;
+template [[host_name("phone_ssm_gates_batch_3")]] kernel phone_ssm_gates_batch_t phone_ssm_gates_batch<3>;
+template [[host_name("phone_ssm_gates_batch_4")]] kernel phone_ssm_gates_batch_t phone_ssm_gates_batch<4>;
+template [[host_name("phone_ssm_gates_batch_5")]] kernel phone_ssm_gates_batch_t phone_ssm_gates_batch<5>;
 kernel void phone_weighted_sum8(device const float4 *experts,device const float *weights,
                                 device float4 *out,constant uint &width,uint2 gid[[thread_position_in_grid]]){
     if(gid.x>=width)return;
@@ -8495,6 +8560,34 @@ kernel void phone_ssm_gates_f32(device const float4 *a,device const float4 *b,de
         out[(s[2]+tile.y)*s[1]+head]=soft*aw[head];
     }
 }
+template<int ROWS>
+kernel void phone_ssm_gates_f32_batch(device const float4 *a,device const float4 *b,device const float4 *x,
+        device const float *dt,device const float *aw,device float *out,constant uint *s,
+        uint tile[[threadgroup_position_in_grid]],ushort lane[[thread_index_in_simdgroup]],ushort sg[[simdgroup_index_in_threadgroup]]){
+    const uint head=tile*4+sg,width=s[0]/4;
+    float alpha[ROWS]={},beta[ROWS]={};
+    for(uint j=lane;j<width;j+=32){
+        const float4 av=a[head*width+j],bv=b[head*width+j];
+        FOR_UNROLL(short r=0;r<ROWS;++r){
+            const float4 v=x[uint(r)*width+j];
+            alpha[r]+=dot(v,av);beta[r]+=dot(v,bv);
+        }
+    }
+    const float dth=dt[head],awh=aw[head];
+    FOR_UNROLL(short r=0;r<ROWS;++r){
+        float z=simd_sum(alpha[r])+dth,g=simd_sum(beta[r]);
+        if(!lane){
+            out[uint(r)*s[1]+head]=1.f/(1.f+exp(-g));
+            float v=exp(-abs(z));
+            float soft=max(z,0.f)+(v<0.0001f?v*(1.f-0.5f*v):log(1.f+v));
+            out[(s[2]+uint(r))*s[1]+head]=soft*awh;
+        }
+    }
+}
+template [[host_name("phone_ssm_gates_f32_batch_2")]] kernel decltype(phone_ssm_gates_f32_batch<2>) phone_ssm_gates_f32_batch<2>;
+template [[host_name("phone_ssm_gates_f32_batch_3")]] kernel decltype(phone_ssm_gates_f32_batch<3>) phone_ssm_gates_f32_batch<3>;
+template [[host_name("phone_ssm_gates_f32_batch_4")]] kernel decltype(phone_ssm_gates_f32_batch<4>) phone_ssm_gates_f32_batch<4>;
+template [[host_name("phone_ssm_gates_f32_batch_5")]] kernel decltype(phone_ssm_gates_f32_batch<5>) phone_ssm_gates_f32_batch<5>;
 
 
 struct phone_gate_weights { ushort4 alpha,beta; };
@@ -8523,7 +8616,10 @@ kernel void phone_lossless_state_gates(device const phone_gate_weights *w,device
     }
 }
 template [[host_name("phone_lossless_state_1")]] kernel decltype(phone_lossless_state_gates<1>) phone_lossless_state_gates<1>;
+template [[host_name("phone_lossless_state_2")]] kernel decltype(phone_lossless_state_gates<1>) phone_lossless_state_gates<2>;
+template [[host_name("phone_lossless_state_3")]] kernel decltype(phone_lossless_state_gates<1>) phone_lossless_state_gates<3>;
 template [[host_name("phone_lossless_state_4")]] kernel decltype(phone_lossless_state_gates<1>) phone_lossless_state_gates<4>;
+template [[host_name("phone_lossless_state_5")]] kernel decltype(phone_lossless_state_gates<1>) phone_lossless_state_gates<5>;
 
 template<ushort N,ushort R,ushort C>
 inline void phone_gate_k_strip_work(device const block_q4_0 *gate,device const block_q4_0 *up,device const float *x,
@@ -8934,6 +9030,7 @@ kernel void phone_q8_hc_rows(device const block_q8_0 *weights,device const float
 typedef decltype(phone_q8_hc_rows<4,4>) phone_q8_hc_rows_t;
 template [[host_name("phone_q8_hc_rows_1_2")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<1,2>;
 template [[host_name("phone_q8_hc_rows_1_4")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<1,4>;
+template [[host_name("phone_q8_hc_rows_2_4")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<2,4>;
 template [[host_name("phone_q8_hc_rows_3_4")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<3,4>;
 template [[host_name("phone_q8_hc_rows_4_2")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<4,2>;
 template [[host_name("phone_q8_hc_rows_4_4")]] kernel phone_q8_hc_rows_t phone_q8_hc_rows<4,4>;
@@ -8989,6 +9086,7 @@ kernel void phone_q4_head(device const block_q4_0 *weights,device const float *x
 }
 typedef decltype(phone_q4_head<4,4>) phone_q4_head_t;
 template [[host_name("phone_q4_head_1_4")]] kernel phone_q4_head_t phone_q4_head<1,4>;
+template [[host_name("phone_q4_head_2_4")]] kernel phone_q4_head_t phone_q4_head<2,4>;
 template [[host_name("phone_q4_head_3_4")]] kernel phone_q4_head_t phone_q4_head<3,4>;
 template [[host_name("phone_q4_head_4_2")]] kernel phone_q4_head_t phone_q4_head<4,2>;
 template [[host_name("phone_q4_head_4_4")]] kernel phone_q4_head_t phone_q4_head<4,4>;
@@ -9200,3 +9298,117 @@ template [[host_name("phone_q4_head_g_2_4")]] kernel phone_q4_head_g_t phone_q4_
 template [[host_name("phone_q4_head_g_3_4")]] kernel phone_q4_head_g_t phone_q4_head_g<3,4>;
 template [[host_name("phone_q4_head_g_4_4")]] kernel phone_q4_head_g_t phone_q4_head_g<4,4>;
 template [[host_name("phone_q4_head_g_5_4")]] kernel phone_q4_head_g_t phone_q4_head_g<5,4>;
+
+#pragma STDC FP_CONTRACT OFF
+kernel void phone_dflash2_conv(
+        device const float *hidden [[buffer(0)]],
+        device const float *dynamic [[buffer(1)]],
+        device const float *base [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        constant uint *cfg [[buffer(4)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]){
+    const uint hidden_size=cfg[0],block_size=cfg[1],kernel_size=cfg[2],group_size=cfg[3];
+    const uint side=cfg[4],h_stride=cfg[5],d_stride=cfg[6],n_taps=cfg[7];
+    const uint c=group.x*128+tid,t=group.y;
+    if(c>=hidden_size)return;
+    const uint n_groups=hidden_size/group_size;
+    const uint pos=t%block_size;
+    const uint g=c/group_size;
+    device const float *dyn_t=dynamic+size_t(t)*d_stride+size_t(side*kernel_size)*n_groups+g;
+    device const float *base_s=base+size_t(side*kernel_size)*hidden_size+c;
+    float acc=0.0f;
+    for(uint tap=0;tap<n_taps;++tap){
+        const float w=dyn_t[tap*n_groups]+base_s[tap*hidden_size];
+        const float v=(pos>=tap)?hidden[size_t(t-tap)*h_stride+c]:0.0f;
+        const float term=w*v;
+        acc=(tap==0)?term:(acc+term);
+    }
+    out[size_t(t)*hidden_size+c]=acc;
+}
+
+kernel void phone_dflash2_selector(
+        device const float *logits [[buffer(0)]],
+        device const int *candidates [[buffer(1)]],
+        device const int *tokens [[buffer(2)]],
+        device const float *gate [[buffer(3)]],
+        device const block_q8_0 *sel_next [[buffer(4)]],
+        device const block_q8_0 *sel_prev [[buffer(5)]],
+        device float *out [[buffer(6)]],
+        constant uint *cfg [[buffer(7)]],
+        uint p [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort slane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]){
+    const uint n_embd=cfg[0],block_size=cfg[1],omit_anchor=cfg[2];
+    const uint logits_stride=cfg[3],gate_stride=cfg[4];
+    const float softcap=as_type<float>(cfg[5]);
+    if(p>=block_size)return;
+    device float *out_row=out+size_t(p)*n_embd;
+    if(p==0){
+        for(uint i=tid;i<n_embd;i+=256)out_row[i]=0.0f;
+        return;
+    }
+    threadgroup float sh_cond[16][256];
+    threadgroup int sh_succ_id[16];
+    threadgroup float sh_unary[16];
+
+    const uint row_cur=p-omit_anchor;
+    if(tid<16){
+        const int sid=candidates[row_cur*16+tid];
+        sh_succ_id[tid]=sid;
+        sh_unary[tid]=logits[size_t(row_cur)*logits_stride+uint(sid)];
+    }
+    device const float *gate_p=gate+size_t(p)*gate_stride;
+    const uint n_pred=(p==1)?1u:16u;
+    if(p==1){
+        const int pid=tokens[0];
+        const uint blk=tid>>5,el=tid&31;
+        const device block_q8_0 &b=sel_prev[size_t(uint(pid))*8+blk];
+        sh_cond[0][tid]=(float(b.qs[el])*float(b.d))*gate_p[tid];
+    }else{
+        const uint j=tid>>4,lane16=tid&15;
+        const int pid=candidates[(row_cur-1)*16+j];
+        device const block_q8_0 *prow=sel_prev+size_t(uint(pid))*8;
+        for(uint k=lane16;k<256;k+=16){
+            const device block_q8_0 &b=prow[k>>5];
+            sh_cond[j][k]=(float(b.qs[k&31])*float(b.d))*gate_p[k];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for(uint pair=0;pair<2;++pair){
+        const uint succ_i=sg*2+pair;
+        const int sid=sh_succ_id[succ_i];
+        const float unary=sh_unary[succ_i];
+        device const block_q8_0 *srow=sel_next+size_t(uint(sid))*8;
+        float sv[8];
+        FOR_UNROLL(uint b=0;b<8;++b){
+            sv[b]=float(srow[b].qs[slane])*float(srow[b].d);
+        }
+        for(uint j=0;j<n_pred;++j){
+            float partial=0.0f;
+            FOR_UNROLL(uint b=0;b<8;++b){
+                partial+=sv[b]*sh_cond[j][b*32+slane];
+            }
+            float score=simd_sum(partial)+unary;
+            if(softcap>0.0f){
+                score=softcap*precise::tanh(score/softcap);
+            }
+            if(slane==0){
+                if(n_pred==1){
+                    for(uint jj=0;jj<16;++jj)out_row[16+jj*16+succ_i]=score;
+                }else{
+                    out_row[16+j*16+succ_i]=score;
+                }
+            }
+        }
+    }
+    if(tid<16){
+        out_row[tid]=float(sh_succ_id[tid]);
+    }
+    for(uint i=272+tid;i<n_embd;i+=256){
+        out_row[i]=0.0f;
+    }
+}
+#pragma STDC FP_CONTRACT DEFAULT

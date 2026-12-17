@@ -71,6 +71,56 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
 
     const int64_t block_size = n_tokens / n_blocks;
     ggml_context * ctx0 = g.ctx0;
+    const int64_t n_taps = std::min(kernel_size, block_size);
+    if (!getenv("PHONE_DISABLE_FUSED_DFLASH_CONV") &&
+        hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32 &&
+        hidden->nb[0] == sizeof(float) && hidden->nb[1] % sizeof(float) == 0 &&
+        hidden->ne[2] == 1 && hidden->ne[3] == 1 &&
+        dynamic->nb[0] == sizeof(float) && dynamic->nb[1] % sizeof(float) == 0 &&
+        dynamic->ne[1] == n_tokens && dynamic->ne[2] == 1 && dynamic->ne[3] == 1 &&
+        ggml_is_contiguous(base) && base->ne[0] == hidden_size &&
+        base->ne[1] == kernel_size && base->ne[2] == 2 && n_taps > 0) {
+        auto cpu = [](ggml_tensor * dst, int ith, int nth, void *) {
+            const auto * h = dst->src[0], * d = dst->src[1], * b = dst->src[2];
+            const int64_t hidden_size = dst->ne[0], n_tokens = dst->ne[1];
+            const int64_t block_size  = dst->op_params[8];
+            const int64_t kernel_size = dst->op_params[9];
+            const int64_t group_size  = dst->op_params[10];
+            const int64_t side        = dst->op_params[11];
+            const int64_t n_taps      = dst->op_params[12];
+            const int64_t n_groups    = hidden_size / group_size;
+            const size_t  h_stride    = h->nb[1] / sizeof(float);
+            const size_t  d_stride    = d->nb[1] / sizeof(float);
+            const auto * hp = static_cast<const float *>(h->data);
+            const auto * dp = static_cast<const float *>(d->data);
+            const auto * bp = static_cast<const float *>(b->data);
+            auto * out = static_cast<float *>(dst->data);
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                const int64_t pos = t % block_size;
+                for (int64_t c = ith; c < hidden_size; c += nth) {
+                    const int64_t g = c / group_size;
+                    float acc = 0.0f;
+                    for (int64_t tap = 0; tap < n_taps; ++tap) {
+                        const float w = dp[t * d_stride + (side * kernel_size + tap) * n_groups + g] +
+                                        bp[(side * kernel_size + tap) * hidden_size + c];
+                        const float v = (pos >= tap) ? hp[(t - tap) * h_stride + c] : 0.0f;
+                        const float term = w * v;
+                        acc = (tap == 0) ? term : (acc + term);
+                    }
+                    out[t * hidden_size + c] = acc;
+                }
+            }
+        };
+        ggml_tensor * args[] = { hidden, dynamic, base };
+        ggml_tensor * fused = ggml_custom_4d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens, 1, 1, args, 3, cpu, GGML_N_TASKS_MAX, nullptr);
+        fused->op_params[8]  = int32_t(block_size);
+        fused->op_params[9]  = int32_t(kernel_size);
+        fused->op_params[10] = int32_t(group_size);
+        fused->op_params[11] = int32_t(side);
+        fused->op_params[12] = int32_t(n_taps);
+        fused->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0x44464356;
+        return fused;
+    }
     // ggml_cont copies even when the tensor is already contiguous
     if (!ggml_is_contiguous(hidden) || hidden->ne[1] != n_tokens) {
         hidden = ggml_cont_2d(ctx0, hidden, hidden_size, n_tokens);
@@ -94,8 +144,6 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     ggml_tensor * weight_all = ggml_add(ctx0, coeff_all, base_side);
 
     // taps at or past block_size only read the left padding and add nothing
-    const int64_t n_taps = std::min(kernel_size, block_size);
-
     ggml_tensor * result = nullptr;
     for (int64_t tap = 0; tap < n_taps; ++tap) {
         ggml_tensor * values = blocks;
@@ -143,6 +191,83 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t row_used   = top_k + top_k * top_k;
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
+    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+
+    if (!getenv("PHONE_DISABLE_FUSED_DFLASH_SELECTOR") &&
+        n_blocks == 1 && top_k == 16 && rank == 256 &&
+        block_size >= 1 && block_size <= tokens_per_block && n_embd >= row_used &&
+        res->t_logits->type == GGML_TYPE_F32 && res->t_logits->nb[0] == sizeof(float) &&
+        res->t_logits->nb[1] % sizeof(float) == 0 &&
+        candidates->type == GGML_TYPE_I32 && ggml_is_contiguous(candidates) &&
+        tokens->type == GGML_TYPE_I32 && tokens->nb[0] == sizeof(int32_t) &&
+        gate->type == GGML_TYPE_F32 && gate->nb[0] == sizeof(float) && gate->nb[1] % sizeof(float) == 0 &&
+        model.dflash_selector_next->type == GGML_TYPE_Q8_0 && model.dflash_selector_next->ne[0] == 256 &&
+        ggml_is_contiguous(model.dflash_selector_next) &&
+        model.dflash_selector_prev->type == GGML_TYPE_Q8_0 && model.dflash_selector_prev->ne[0] == 256 &&
+        ggml_is_contiguous(model.dflash_selector_prev)) {
+        const float softcap = (hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f)
+            ? hparams.f_final_logit_softcapping : 0.0f;
+        auto cpu = [](ggml_tensor * dst, int ith, int nth, void *) {
+            const auto * logits = dst->src[0], * cand = dst->src[1], * tok = dst->src[2];
+            const auto * gate_t = dst->src[3], * snext = dst->src[4], * sprev = dst->src[5];
+            const int64_t n_embd = dst->ne[0], block_sz = dst->ne[1];
+            const int32_t omit = dst->op_params[8];
+            float cap = 0.0f;
+            memcpy(&cap, &dst->op_params[9], sizeof(float));
+            const size_t l_stride = logits->nb[1] / sizeof(float);
+            const size_t g_stride = gate_t->nb[1] / sizeof(float);
+            const auto * lp = static_cast<const float *>(logits->data);
+            const auto * cp = static_cast<const int32_t *>(cand->data);
+            const auto * tp = static_cast<const int32_t *>(tok->data);
+            const auto * gp = static_cast<const float *>(gate_t->data);
+            const auto * traits = ggml_get_type_traits(GGML_TYPE_Q8_0);
+            auto * out = static_cast<float *>(dst->data);
+            for (int64_t p = ith; p < block_sz; p += nth) {
+                float * row = out + p * n_embd;
+                std::fill(row, row + n_embd, 0.0f);
+                if (p == 0) continue;
+                const int64_t rcur = p - omit;
+                const int64_t npred = (p == 1) ? 1 : 16;
+                float cond[16][256];
+                for (int64_t j = 0; j < npred; ++j) {
+                    const int32_t pid = (p == 1) ? tp[0] : cp[(rcur - 1) * 16 + j];
+                    traits->to_float(static_cast<const char *>(sprev->data) + size_t(pid) * sprev->nb[1], cond[j], 256);
+                    for (int k = 0; k < 256; ++k) cond[j][k] *= gp[size_t(p) * g_stride + k];
+                }
+                for (int64_t i = 0; i < 16; ++i) {
+                    const int32_t sid = cp[rcur * 16 + i];
+                    row[i] = float(sid);
+                    const float u = lp[size_t(rcur) * l_stride + size_t(sid)];
+                    float sv[256];
+                    traits->to_float(static_cast<const char *>(snext->data) + size_t(sid) * snext->nb[1], sv, 256);
+                    for (int64_t j = 0; j < npred; ++j) {
+                        float dot = 0.0f;
+                        for (int k = 0; k < 256; ++k) dot += sv[k] * cond[j][k];
+                        float sc = dot + u;
+                        if (cap > 0.0f) sc = cap * std::tanh(sc / cap);
+                        if (npred == 1) {
+                            for (int64_t jj = 0; jj < 16; ++jj) row[16 + jj * 16 + i] = sc;
+                        } else {
+                            row[16 + j * 16 + i] = sc;
+                        }
+                    }
+                }
+            }
+        };
+        ggml_tensor * args[] = {
+            res->t_logits, candidates, tokens, gate,
+            model.dflash_selector_next, model.dflash_selector_prev
+        };
+        ggml_tensor * packed = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, block_size, 1, 1, args, 6, cpu, GGML_N_TASKS_MAX, nullptr);
+        packed->op_params[8] = int32_t(omit_anchor ? 1 : 0);
+        memcpy(&packed->op_params[9], &softcap, sizeof(float));
+        packed->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0x4446534c;
+        g.cb(packed, "dflash2_lattice", -1);
+        res->t_h_nextn = packed;
+        ggml_build_forward_expand(g.gf, packed);
+        return;
+    }
+
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], projection_rows);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, projection_rows);
@@ -151,7 +276,6 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         candidates = ggml_concat(ctx0,ggml_view_2d(ctx0,candidates,top_k,1,candidates->nb[1],0),candidates,1);
         unary = ggml_concat(ctx0,ggml_view_2d(ctx0,unary,top_k,1,unary->nb[1],0),unary,1);
     }
-    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.

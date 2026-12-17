@@ -12,6 +12,9 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 
 namespace flash_preview {
 struct state {
@@ -225,9 +228,8 @@ static int advance(state &layer,const float *prediction) {
             }else if(!layer.exempt_one && layer.residency_bias==0.5 && getenv("PHONE_THRESHOLD_TOP8")){
                 winners=threshold_top8(layer,prediction,cutoff);
                 static bool seen=false;if(!seen){seen=true;puts("threshold_exact_top8=1");}
-            }else if(!layer.exempt_one && layer.residency_bias==0.5 && getenv("PHONE_WARM_TOP8")){
+            }else if(!layer.exempt_one && layer.residency_bias==0.5 && !getenv("PHONE_DISABLE_WARM_TOP8")){
                 winners=warm_top8(layer,prediction,cutoff);
-                static bool seen=false;if(!seen){seen=true;puts("warm_exact_top8=1");}
             }else
 #endif
             {
@@ -344,37 +346,63 @@ static ggml_tensor *forecast_weight(int il,ggml_tensor *gate) {
     out.weight_context=wc;out.weight_buffer=buf;out.weight=tensor;
     return tensor;
 }
+static inline void mask_logits_row(float *dst, const float *act, const int *age, int cutoff) {
 #if defined(__aarch64__)
-static void route_four_rows(ggml_tensor *out,state &layer,int first){
-    const float *inputs[4],*actual[4],*forecast[4];
-    for(int row=0;row<4;++row){
-        auto data=[&](int idx){
-            const auto *src=out->src[idx];
-            GGML_ASSERT(src->type==GGML_TYPE_F32 && src->nb[0]==sizeof(float));
-            return reinterpret_cast<const float *>(static_cast<const char *>(src->data)+(first+row)*src->nb[1]);
+    const int32x4_t vcut = vdupq_n_s32(cutoff);
+    const float32x4_t vneginf = vdupq_n_f32(-std::numeric_limits<float>::infinity());
+    for (int e = 0; e < 256; e += 16) {
+        vst1q_f32(dst + e +  0, vbslq_f32(vcgeq_s32(vld1q_s32(age + e +  0), vcut), vld1q_f32(act + e +  0), vneginf));
+        vst1q_f32(dst + e +  4, vbslq_f32(vcgeq_s32(vld1q_s32(age + e +  4), vcut), vld1q_f32(act + e +  4), vneginf));
+        vst1q_f32(dst + e +  8, vbslq_f32(vcgeq_s32(vld1q_s32(age + e +  8), vcut), vld1q_f32(act + e +  8), vneginf));
+        vst1q_f32(dst + e + 12, vbslq_f32(vcgeq_s32(vld1q_s32(age + e + 12), vcut), vld1q_f32(act + e + 12), vneginf));
+    }
+#else
+    for (int e = 0; e < 256; ++e) dst[e] = age[e] >= cutoff ? act[e] : -std::numeric_limits<float>::infinity();
+#endif
+}
+
+#if defined(__aarch64__)
+static inline void compute_four_predictions(const ggml_tensor *out, const state &layer, int first, float *pred_base) {
+    const float *inputs[4], *forecast[4];
+    for (int row = 0; row < 4; ++row) {
+        auto data = [&](int idx) {
+            const auto *src = out->src[idx];
+            return reinterpret_cast<const float *>(static_cast<const char *>(src->data) + (first + row) * src->nb[1]);
         };
-        inputs[row]=data(2);actual[row]=data(0);forecast[row]=data(1);
+        inputs[row] = data(2);
+        forecast[row] = data(1);
     }
-    float32x4_t lo[4]={},hi[4]={};
-    for(int k=0;k<2048;++k){
-        auto *w=layer.transposed_a.data()+k*8;
-        auto lower=vld1q_f32(w),upper=vld1q_f32(w+4);
-        for(int row=0;row<4;++row){
-            lo[row]=vfmaq_n_f32(lo[row],lower,inputs[row][k]);
-            hi[row]=vfmaq_n_f32(hi[row],upper,inputs[row][k]);
+    float32x4_t lo[4] = {}, hi[4] = {};
+    for (int k = 0; k < 2048; ++k) {
+        const float *w = layer.transposed_a.data() + k * 8;
+        const auto lower = vld1q_f32(w), upper = vld1q_f32(w + 4);
+        for (int row = 0; row < 4; ++row) {
+            lo[row] = vfmaq_n_f32(lo[row], lower, inputs[row][k]);
+            hi[row] = vfmaq_n_f32(hi[row], upper, inputs[row][k]);
         }
     }
+    for (int row = 0; row < 4; ++row) {
+        float hidden[8];
+        vst1q_f32(hidden, lo[row]);
+        vst1q_f32(hidden + 4, hi[row]);
+        float *prediction = pred_base + size_t(first + row) * 256;
+        for (int e = 0; e < 256; e += 4) {
+            auto sum = vdupq_n_f32(0);
+            for (int k = 0; k < 8; ++k) sum = vfmaq_n_f32(sum, vld1q_f32(layer.transposed_b.data() + 256 * k + e), hidden[k]);
+            vst1q_f32(prediction + e, vaddq_f32(vld1q_f32(forecast[row] + e), sum));
+        }
+    }
+}
+
+static void route_four_rows(ggml_tensor *out,state &layer,int first){
+    float pred4[4 * 256];
+    compute_four_predictions(out, layer, first, pred4 - size_t(first) * 256);
     for(int row=0;row<4;++row){
-        float hidden[8],prediction[256];
-        vst1q_f32(hidden,lo[row]);vst1q_f32(hidden+4,hi[row]);
-        for(int e=0;e<256;e+=4){
-            auto sum=vdupq_n_f32(0);
-            for(int k=0;k<8;++k)sum=vfmaq_n_f32(sum,vld1q_f32(layer.transposed_b.data()+256*k+e),hidden[k]);
-            vst1q_f32(prediction+e,vaddq_f32(vld1q_f32(forecast[row]+e),sum));
-        }
-        int cutoff=advance(layer,prediction);
-        auto *dst=reinterpret_cast<float *>(static_cast<char *>(out->data)+(first+row)*out->nb[1]);
-        for(int e=0;e<256;++e)dst[e]=layer.age[e]>=cutoff?actual[row][e]:-std::numeric_limits<float>::infinity();
+        const auto *src0 = out->src[0];
+        const float *act = reinterpret_cast<const float *>(static_cast<const char *>(src0->data) + (first + row) * src0->nb[1]);
+        int cutoff = advance(layer, pred4 + row * 256);
+        auto *dst = reinterpret_cast<float *>(static_cast<char *>(out->data) + (first + row) * out->nb[1]);
+        mask_logits_row(dst, act, layer.age.data(), cutoff);
     }
 }
 #endif
@@ -384,8 +412,39 @@ static void route(ggml_tensor *out,int ith,int,void *opaque) {
     auto &layer=*static_cast<state *>(opaque);
     int t=0;
 #if defined(__aarch64__)
-    if(out->ne[1]>8 && out->src[2] && !layer.transposed_a.empty())
-        for(;t+4<=out->ne[1];t+=4)route_four_rows(out,layer,t);
+    if(out->ne[1]>8 && out->src[2] && !layer.transposed_a.empty()){
+#ifdef __APPLE__
+        const int n_four = int(out->ne[1]) / 4;
+        if (n_four >= 8) {
+            static thread_local std::vector<float> pred_scratch;
+            const size_t needed = size_t(n_four * 4) * 256;
+            if (pred_scratch.size() < needed) pred_scratch.resize(needed);
+            struct pred_ctx { const ggml_tensor *out; const state *layer; float *pred; int n_four; int lanes; };
+            const int lanes = std::min<int>(6, (n_four + 3) / 4);
+            pred_ctx ctx{out, &layer, pred_scratch.data(), n_four, lanes};
+            dispatch_apply_f(size_t(lanes), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &ctx, [](void *arg, size_t lane) {
+                const auto &c = *static_cast<const pred_ctx *>(arg);
+                const int b0 = (c.n_four * int(lane)) / c.lanes;
+                const int b1 = (c.n_four * (int(lane) + 1)) / c.lanes;
+                for (int b = b0; b < b1; ++b) {
+                    compute_four_predictions(c.out, *c.layer, b * 4, c.pred);
+                }
+            });
+            const auto *src0 = out->src[0];
+            const int n_done = n_four * 4;
+            for (int r = 0; r < n_done; ++r) {
+                const float *act = reinterpret_cast<const float *>(static_cast<const char *>(src0->data) + r * src0->nb[1]);
+                const int cutoff = advance(layer, pred_scratch.data() + size_t(r) * 256);
+                float *dst = reinterpret_cast<float *>(static_cast<char *>(out->data) + r * out->nb[1]);
+                mask_logits_row(dst, act, layer.age.data(), cutoff);
+            }
+            t = n_done;
+        } else
+#endif
+        {
+            for(;t+4<=out->ne[1];t+=4)route_four_rows(out,layer,t);
+        }
+    }
 #endif
     for(;t<out->ne[1];++t) {
         auto row=[&](int i) {
@@ -394,6 +453,12 @@ static void route(ggml_tensor *out,int ith,int,void *opaque) {
             return reinterpret_cast<const float *>(static_cast<const char *>(s->data)+t*s->nb[1]);
         };
         const float *actual=row(0);
+        if (!out->src[1] && !out->src[2]) {
+            int cutoff = advance(layer, actual);
+            float *dest = reinterpret_cast<float *>(static_cast<char *>(out->data) + t * out->nb[1]);
+            mask_logits_row(dest, actual, layer.age.data(), cutoff);
+            continue;
+        }
         std::array<float,256> prediction;
         std::copy_n(out->src[1]?row(1):actual,256,prediction.begin());
         if(out->src[2]) {
@@ -438,7 +503,7 @@ static void route(ggml_tensor *out,int ith,int,void *opaque) {
         }
         int cutoff=advance(layer,prediction.data());
         float *dest=reinterpret_cast<float *>(static_cast<char *>(out->data)+t*out->nb[1]);
-        for(int e=0;e<256;++e)dest[e]=layer.age[e]>=cutoff?actual[e]:-std::numeric_limits<float>::infinity();
+        mask_logits_row(dest, actual, layer.age.data(), cutoff);
     }
 }
 

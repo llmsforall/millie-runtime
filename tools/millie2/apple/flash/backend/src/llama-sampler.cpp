@@ -6,6 +6,10 @@
 
 #include "ggml-cpp.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include <array>
 #include <algorithm>
 #include <cassert>
@@ -893,6 +897,8 @@ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler) {
     return chain->n_nodes;
 }
 
+static bool llama_sampler_try_fast_top_k(struct llama_sampler * smpl, const float * logits, int n_vocab, llama_token * out_token);
+
 llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_context * ctx, int32_t idx) {
     const llama_token   sampled_token  = llama_get_sampled_token_ith     (ctx, idx);
     const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
@@ -939,6 +945,10 @@ llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_conte
     } else {
         const auto * logits = llama_get_logits_ith(ctx, idx);
         GGML_ASSERT(logits != nullptr);
+        llama_token fast_token = LLAMA_TOKEN_NULL;
+        if (llama_sampler_try_fast_top_k(smpl, logits, n_vocab, &fast_token)) {
+            return fast_token;
+        }
         cur.resize(n_vocab);
         for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
             cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -4040,6 +4050,170 @@ static struct llama_sampler_i llama_sampler_logit_bias_i = {
     /* .backend_reset     = */ llama_sampler_logit_bias_backend_reset,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_logit_bias>,
 };
+
+// Fast single-pass NEON top-k pre-filter for standard stochastic sampling chains
+// ([optional logit_bias] -> top_k (1 <= k <= 64) -> top_p / min_p / temp / dist).
+// Avoids writing and partially sorting 248k 12-byte structs (6 MB DRAM traffic/token)
+// while preserving bit-identical candidate ordering and RNG draws.
+static bool llama_sampler_try_fast_top_k(
+        struct llama_sampler * smpl,
+        const float          * logits,
+        int                    n_vocab,
+        llama_token          * out_token) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i || n_vocab <= 1024) {
+        return false;
+    }
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+    if (chain->is_init) {
+        return false;
+    }
+
+    const llama_sampler_logit_bias * bias_ctx = nullptr;
+    int32_t top_k = 0;
+    size_t resume_idx = 0;
+    bool matched_top_k = false;
+
+    for (size_t i = 0; i < chain->samplers.size(); ++i) {
+        const auto * s = chain->samplers[i].ptr;
+        if (!s || !s->iface || s->iface == &llama_sampler_empty_i || s->iface->apply == nullptr) {
+            continue;
+        }
+        if (s->iface == &llama_sampler_logit_bias_i && !bias_ctx) {
+            const auto * lb = (const llama_sampler_logit_bias *) s->ctx;
+            if (lb->logit_bias.size() > 8) {
+                return false;
+            }
+            bias_ctx = lb;
+            continue;
+        }
+        if (s->iface == &llama_sampler_top_k_i) {
+            const auto * tk = (const llama_sampler_top_k *) s->ctx;
+            if (tk->k >= 1 && tk->k <= 64 && tk->k < n_vocab) {
+                top_k = tk->k;
+                resume_idx = i + 1;
+                matched_top_k = true;
+            }
+        }
+        break;
+    }
+
+    if (!matched_top_k) {
+        return false;
+    }
+
+    const int bias_n = bias_ctx ? (int) bias_ctx->logit_bias.size() : 0;
+    const int keep = top_k + bias_n + 1;
+    static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit;
+    };
+
+    auto & cur = chain->cur;
+    cur.clear();
+    if (cur.capacity() < 512) {
+        cur.reserve(512);
+    }
+
+    float thresh = -INFINITY;
+    auto compact_candidates = [&]() {
+        if ((int) cur.size() > keep) {
+            std::nth_element(cur.begin(), cur.begin() + (keep - 1), cur.end(), comp);
+            thresh = cur[keep - 1].logit;
+            cur.resize(keep);
+        }
+    };
+
+    int token_id = 0;
+#if defined(__aarch64__)
+    float32x4_t vthresh = vdupq_n_f32(thresh);
+    for (; token_id + 16 <= n_vocab; token_id += 16) {
+        const float32x4_t v0 = vld1q_f32(logits + token_id);
+        const float32x4_t v1 = vld1q_f32(logits + token_id + 4);
+        const float32x4_t v2 = vld1q_f32(logits + token_id + 8);
+        const float32x4_t v3 = vld1q_f32(logits + token_id + 12);
+        const float32x4_t m01 = vmaxq_f32(v0, v1);
+        const float32x4_t m23 = vmaxq_f32(v2, v3);
+        const uint32x4_t any = vcgeq_f32(vmaxq_f32(m01, m23), vthresh);
+        if (vmaxvq_u32(any) != 0) {
+            for (int j = 0; j < 16; ++j) {
+                const float val = logits[token_id + j];
+                if (val >= thresh) {
+                    cur.push_back(llama_token_data{token_id + j, val, 0.0f});
+                }
+            }
+            if (cur.size() >= 384) {
+                compact_candidates();
+                vthresh = vdupq_n_f32(thresh);
+            }
+        }
+    }
+#endif
+    for (; token_id < n_vocab; ++token_id) {
+        const float val = logits[token_id];
+        if (val >= thresh) {
+            cur.push_back(llama_token_data{token_id, val, 0.0f});
+            if (cur.size() >= 384) {
+                compact_candidates();
+            }
+        }
+    }
+
+    if (bias_ctx) {
+        for (const auto & lb : bias_ctx->logit_bias) {
+            if (lb.token < 0 || lb.token >= n_vocab) {
+                continue;
+            }
+            bool found = false;
+            for (auto & item : cur) {
+                if (item.id == lb.token) {
+                    item.logit += lb.bias;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && lb.bias > 0.0f) {
+                const float biased = logits[lb.token] + lb.bias;
+                if (biased >= thresh) {
+                    cur.push_back(llama_token_data{lb.token, biased, 0.0f});
+                }
+            }
+        }
+    }
+
+    if ((int) cur.size() <= top_k) {
+        return false;
+    }
+
+    std::partial_sort(cur.begin(), cur.begin() + (top_k + 1), cur.end(), comp);
+    for (int j = 0; j < top_k; ++j) {
+        if (!(cur[j].logit > cur[j + 1].logit)) {
+            return false;
+        }
+    }
+
+    cur.resize(top_k);
+    llama_token_data_array cur_p = {
+        /* .data     = */ cur.data(),
+        /* .size     = */ (size_t) top_k,
+        /* .selected = */ -1,
+        /* .sorted   = */ true,
+    };
+
+    {
+        time_meas tm(chain->t_sample_us, chain->params.no_perf);
+        for (size_t i = resume_idx; i < chain->samplers.size(); ++i) {
+            auto * sub = chain->samplers[i].ptr;
+            if (sub && sub->iface && sub->iface->apply) {
+                llama_sampler_apply(sub, &cur_p);
+            }
+        }
+    }
+
+    GGML_ASSERT(cur_p.selected >= 0 && cur_p.selected < (int32_t) cur_p.size);
+    const llama_token token = cur_p.data[cur_p.selected].id;
+    llama_sampler_accept(smpl, token);
+    *out_token = token;
+    return true;
+}
 
 struct llama_sampler * llama_sampler_init_logit_bias(
                          int32_t   n_vocab,

@@ -137,12 +137,19 @@ void dequantize_q4_0(device const block_q4_0 * xb, short il, thread type4x4 & re
     const ushort mask0 = il ? 0x00F0 : 0x000F;
     const ushort mask1 = mask0 << 8;
 
-    float4x4 reg_f;
+    const ushort4 q0 = *(device const packed_ushort4 *)(qs + 0);
+    const ushort4 q1 = *(device const packed_ushort4 *)(qs + 4);
 
-    for (int i = 0; i < 8; i++) {
-        reg_f[i/2][2*(i%2) + 0] = d1 * (qs[i] & mask0) + md;
-        reg_f[i/2][2*(i%2) + 1] = d2 * (qs[i] & mask1) + md;
-    }
+    const float4 lo0 = float4(q0 & mask0) * d1 + md;
+    const float4 hi0 = float4(q0 & mask1) * d2 + md;
+    const float4 lo1 = float4(q1 & mask0) * d1 + md;
+    const float4 hi1 = float4(q1 & mask1) * d2 + md;
+
+    float4x4 reg_f;
+    reg_f[0] = float4(lo0.x, hi0.x, lo0.y, hi0.y);
+    reg_f[1] = float4(lo0.z, hi0.z, lo0.w, hi0.w);
+    reg_f[2] = float4(lo1.x, hi1.x, lo1.y, hi1.y);
+    reg_f[3] = float4(lo1.z, hi1.z, lo1.w, hi1.w);
 
     reg = (type4x4) reg_f;
 }

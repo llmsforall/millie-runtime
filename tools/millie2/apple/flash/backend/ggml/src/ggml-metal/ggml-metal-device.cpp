@@ -830,6 +830,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
         }
         if(getenv("PHONE_DELTA_PACK") && !check){static bool logged=false;if(!logged){logged=true;puts("vector_cached_replay=1");}}
     }
+    const bool chunk16 = op->src[0]->type == GGML_TYPE_F32 && nsg == 4 && ne20 == 128 && ne30 == 1 &&
+        K == 1 && ggml_get_op_params_i32(op, 2) == 0 && op->src[2]->ne[2] >= 16 &&
+        op->op_params[3] == 0 && !getenv("PHONE_DISABLE_CHUNK_GDN");
+    if (chunk16) {
+        suffix = "_chunk16";
+    }
     snprintf(base, 256, "kernel_gated_delta_net_%s_%d%s", ggml_type_name(op->src[0]->type), nsg,suffix);
     snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d", base, ne20, ne30, K, replay ? 1 : 0);
 
@@ -1130,7 +1136,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         res.nr0 = NRA;
         res.nr1 = NRB;
 
-        const size_t smem_a = NRA * N_MM_NK_TOTAL * sizeof(ggml_fp16_t);
+        const size_t smem_a = NRA * (N_MM_NK_TOTAL + 8) * sizeof(ggml_fp16_t);
         res.smem = smem_a;
     } else {
         res.nr0 = 64;
@@ -1460,9 +1466,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
 
-    const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
-
     const bool use_tensor = props_dev->has_tensor && !prec_f32;
+
+    const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
 
     const char * infix = use_tensor ? "_tensor" : "";
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");

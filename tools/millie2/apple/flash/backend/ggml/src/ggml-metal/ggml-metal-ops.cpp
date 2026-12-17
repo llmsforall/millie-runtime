@@ -32,12 +32,43 @@ extern "C" void phone_begin_direct_output(const ggml_tensor *t,ggml_metal_buffer
 extern "C" bool phone_end_direct_output(){
     phone_output_tensor=nullptr;phone_output_buffer={};return phone_output_bound;
 }
+static const ggml_tensor *phone_prefill_ring_tensor=nullptr;
+static ggml_metal_buffer_id phone_prefill_ring_buffer={nullptr,0};
+static int phone_prefill_ring_slot=-1;
+static bool phone_prefill_ring_consumed=false;
+extern "C" void phone_bind_prefill_ring_buffer(const ggml_tensor *dst,ggml_backend_buffer_t ring_buf,int slot){
+    if(!dst || !ring_buf || slot<0){
+        phone_prefill_ring_tensor=nullptr;
+        phone_prefill_ring_buffer={nullptr,0};
+        phone_prefill_ring_slot=-1;
+        phone_prefill_ring_consumed=false;
+        return;
+    }
+    ggml_tensor dummy{};
+    dummy.buffer=ring_buf;
+    dummy.data=ggml_backend_buffer_get_base(ring_buf);
+    ggml_metal_buffer_t ctx=(ggml_metal_buffer_t)ring_buf->context;
+    phone_prefill_ring_tensor=dst;
+    phone_prefill_ring_buffer=ggml_metal_buffer_get_id(ctx,&dummy);
+    phone_prefill_ring_slot=slot;
+    phone_prefill_ring_consumed=false;
+}
+extern "C" int phone_take_consumed_prefill_ring_slot(){
+    if(!phone_prefill_ring_consumed || phone_prefill_ring_slot<0)return -1;
+    const int s=phone_prefill_ring_slot;
+    phone_prefill_ring_tensor=nullptr;
+    phone_prefill_ring_buffer={nullptr,0};
+    phone_prefill_ring_slot=-1;
+    phone_prefill_ring_consumed=false;
+    return s;
+}
 static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
     if (!t) {
         return { nullptr, 0 };
     }
 
     if(t==phone_output_tensor){phone_output_bound=true;return phone_output_buffer;}
+    if(t==phone_prefill_ring_tensor){phone_prefill_ring_consumed=true;return phone_prefill_ring_buffer;}
     ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
 
     ggml_metal_buffer_t ctx = (ggml_metal_buffer_t) buffer->context;
@@ -95,6 +126,24 @@ struct ggml_metal_op {
     }
 
     int full_index(int i) const {return i<n_nodes()?idxs.at(i):idx_end;}
+
+    ggml_tensor * next_gf_node(int i) const {
+        for (int k = full_index(i) + 1; k < gf->n_nodes; ++k) {
+            if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                return gf->nodes[k];
+            }
+        }
+        return nullptr;
+    }
+
+    ggml_tensor * prev_gf_node(int i) const {
+        for (int k = full_index(i) - 1; k >= 0; --k) {
+            if (!ggml_op_is_empty(gf->nodes[k]->op) && !ggml_is_empty(gf->nodes[k])) {
+                return gf->nodes[k];
+            }
+        }
+        return nullptr;
+    }
 
     int n_nodes() const {
         return idxs.size();
@@ -173,6 +222,23 @@ ggml_metal_op_t ggml_metal_op_init(
         debug_graph);
 
     return res;
+}
+
+static std::atomic<const ggml_tensor *> g_phone_prev_split_tail{nullptr};
+
+void phone_note_metal_split_tail(const struct ggml_cgraph * gf) {
+    if (!gf || gf->n_nodes <= 0) {
+        g_phone_prev_split_tail.store(nullptr, std::memory_order_relaxed);
+        return;
+    }
+    for (int k = gf->n_nodes - 1; k >= 0; --k) {
+        const ggml_tensor * t = gf->nodes[k];
+        if (t && !ggml_op_is_empty(t->op) && !ggml_is_empty(t)) {
+            g_phone_prev_split_tail.store(t, std::memory_order_relaxed);
+            return;
+        }
+    }
+    g_phone_prev_split_tail.store(nullptr, std::memory_order_relaxed);
 }
 
 void phone_set_down_phase(ggml_metal_op_t ctx,int phase,void *buffer){ctx->down_phase=phase;ctx->down_buffer=buffer;}
@@ -415,12 +481,16 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 break;
             }
             if(node->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424d4d){
-                uint32_t tiles=node->ne[0];
+                GGML_ASSERT(node->src[0]->nb[0]==sizeof(float) && node->src[1]->nb[0]==sizeof(int32_t));
+                struct { uint32_t tiles; uint32_t score_stride; } cfg{
+                    uint32_t(node->ne[0]),
+                    uint32_t(node->src[0]->nb[1]/sizeof(float))
+                };
                 ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,"phone_rba_moments"));
                 for(int j=0;j<2;++j)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[j]),j);
                 ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),2);
-                ggml_metal_encoder_set_bytes(ctx->enc,&tiles,sizeof(tiles),3);
-                ggml_metal_encoder_dispatch_threadgroups(ctx->enc,tiles,1,1,256,1,1);break;
+                ggml_metal_encoder_set_bytes(ctx->enc,&cfg,sizeof(cfg),3);
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc,cfg.tiles,node->ne[2],1,256,1,1);break;
             }
             if(node->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424253){
                 struct { uint32_t cols; float bias; } cfg{uint32_t(node->ne[0]), 0.5f};
@@ -434,10 +504,14 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 break;
             }
             if(node->op_params[GGML_MAX_OP_PARAMS/4-1]==0x52424944){
+                GGML_ASSERT(node->ne[0]==512 && node->src[0]->nb[0]==sizeof(int32_t) && node->src[1]->ne[0]==512 &&
+                            node->src[0]->ne[1]==node->ne[1] && node->src[1]->ne[1]==node->ne[1]);
+                uint32_t plan_stride=uint32_t(node->src[0]->nb[1]/sizeof(int32_t));
                 ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,"phone_rba_active_ids"));
                 for(int j=0;j<2;++j)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[j]),j);
                 ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),2);
-                ggml_metal_encoder_dispatch_threadgroups(ctx->enc,8,1,1,64,1,1);
+                ggml_metal_encoder_set_bytes(ctx->enc,&plan_stride,sizeof(plan_stride),3);
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc,8,node->ne[1],1,64,1,1);
                 static bool seen=false;if(!seen){seen=true;puts("device_rba_rerank=1");}
                 break;
             }
@@ -474,9 +548,11 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 const bool paired=getenv("PHONE_Q8_PAIR_INDEX") && !plan &&
                     (q->ne[2]%2==0 || (!append_live && q->ne[2]==5 && index->ne[2]>=512));
                 const uint32_t queries=four?4:paired?2:1;
+                GGML_ASSERT(!plan || (plan->type==GGML_TYPE_I32 && plan->nb[0]==sizeof(int32_t) && plan->ne[1]==q->ne[2]));
+                GGML_ASSERT(!plan || !live || (live->type==GGML_TYPE_F32 && live->nb[0]==sizeof(float) && live->ne[1]==q->ne[2]));
                 uint32_t cfg[]={uint32_t(index->ne[2]),uint32_t(node->ne[0]),uint32_t(q->nb[2]/4),uint32_t(q->nb[1]/4),
-                               uint32_t(plan!=nullptr),uint32_t(live?live->nb[2]:0),uint32_t(live && live->type==GGML_TYPE_F32),groups,queries,
-                               uint32_t(append_live?live->nb[1]/sizeof(float):0),uint32_t(q->ne[2])};
+                               uint32_t(plan!=nullptr),uint32_t(plan?plan->nb[1]/sizeof(int32_t):0),uint32_t(live && live->type==GGML_TYPE_F32),groups,queries,
+                               uint32_t((append_live || plan) && live?live->nb[1]/sizeof(float):0),uint32_t(q->ne[2])};
                 const bool native_round=!append_live && getenv("PHONE_NATIVE_SELECTOR_ROUND") && ggml_metal_device_get_props(ctx->dev)->has_bfloat;
                 const bool staged=!plan && !append_live && !four && index->ne[2]>=512 && getenv("PHONE_STAGE_SELECTOR_KEYS");
                 const char *kernel=four?(native_round?"phone_archive_score_q8_bfloat_four":"phone_archive_score_q8_four"):
@@ -940,15 +1016,17 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             }
             if(node->op_params[GGML_MAX_OP_PARAMS/4-1]==0x51425355){
                 uint32_t width=node->ne[0];
-                const bool four=getenv("PHONE_SHARED_GLU_FOUR") && width==512 && node->ne[1]==4;
-                ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,four?"phone_shared_glu_four":"phone_shared_glu"));
+                const int nt=int(node->ne[1]);
+                const bool batched=getenv("PHONE_SHARED_GLU_FOUR") && width==512 && nt>=2 && nt<=5;
+                const char *glu_fn=nt==5?"phone_shared_glu_five":nt==4?"phone_shared_glu_four":nt==3?"phone_shared_glu_three":"phone_shared_glu_two";
+                ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,batched?glu_fn:"phone_shared_glu"));
                 for(int i=0;i<3;++i)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[i]),i);
                 ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),3);
-                if(four){
+                if(batched){
                     uint32_t cfg[]={uint32_t(node->src[0]->nb[1]),0,0,uint32_t(node->src[2]->nb[1]/4),0,1};
                     ggml_metal_encoder_set_bytes(ctx->enc,cfg,sizeof(cfg),4);
                     ggml_metal_encoder_dispatch_threadgroups(ctx->enc,width/8,1,1,128,1,1);
-                    static bool logged=false;if(!logged){logged=true;printf("shared_glu_four=1\n");}
+                    static unsigned logged=0;if(!(logged&(1u<<nt))){logged|=1u<<nt;printf("shared_glu_batch=%d\n",nt);}
                 }else{
                     ggml_metal_encoder_set_bytes(ctx->enc,&width,4,4);
                     ggml_metal_encoder_dispatch_threadgroups(ctx->enc,width/4,node->ne[1],1,128,1,1);
@@ -970,12 +1048,13 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     break;
                 }
                 if(node->src[0]->type==GGML_TYPE_Q8_0){
-                    GGML_ASSERT(nt==1 || nt==4);
-                    ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,nt==1?"phone_q8_pair_down_1":"phone_q8_pair_down_4"));
+                    GGML_ASSERT(nt>=1 && nt<=5);
+                    char pair_fn[32];snprintf(pair_fn,sizeof(pair_fn),"phone_q8_pair_down_%u",nt);
+                    ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,pair_fn));
                     for(int i=0;i<5;++i)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[i]),i);
                     ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),5);
                     ggml_metal_encoder_dispatch_threadgroups(ctx->enc,516,1,1,64,1,1);
-                    static unsigned seen=0;if(!(seen&nt)){seen|=nt;printf("q8_paired_down_width=%u\n",nt);}
+                    static unsigned seen=0;if(!(seen&(1u<<nt))){seen|=1u<<nt;printf("q8_paired_down_width=%u\n",nt);}
                     break;
                 }
                 const char *setting=getenv("PHONE_PAIRED_HC_BLOCK");
@@ -1050,19 +1129,24 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     break;
                 }
                 if(node->src[0]->type==GGML_TYPE_Q8_0){
-                    GGML_ASSERT(nt==1 || nt==4 || nt==8);
+                    GGML_ASSERT((nt>=1 && nt<=5) || nt==8);
                     const bool wide=nt==8 || getenv("PHONE_Q8_HC_WIDE")!=nullptr;
-                    const bool reg=wide && nt!=8 && getenv("PHONE_Q8_REGISTER_DOWN");
-                    const bool two_rows=wide && !reg && nt!=8 && getenv("PHONE_Q8_DOWN_TWO_ROWS") && node->ne[0]%2==0;
-                    const char *fn=nt==1?(wide?"phone_q8_hcd_one_wide":"phone_q8_hcd_one"):(wide?"phone_q8_hcd_four_wide":"phone_q8_hcd_four");
+                    const bool reg=wide && (nt==1 || nt==4) && getenv("PHONE_Q8_REGISTER_DOWN");
+                    const bool two_rows=wide && !reg && (nt==1 || nt==4) && getenv("PHONE_Q8_DOWN_TWO_ROWS") && node->ne[0]%2==0;
+                    static const char *const hcd_words[6]={nullptr,"one","two","three","four","five"};
+                    char hcd_name[40];
+                    const char *fn="phone_q8_hcd_eight";
+                    if(nt<=5){
+                        snprintf(hcd_name,sizeof(hcd_name),wide?"phone_q8_hcd_%s_wide":"phone_q8_hcd_%s",hcd_words[nt]);
+                        fn=hcd_name;
+                    }
                     if(two_rows)fn=nt==1?"phone_q8_hcd_two_rows_one":"phone_q8_hcd_two_rows_four";
-                    if(nt==8)fn="phone_q8_hcd_eight";
                     if(reg){fn=nt==1?"phone_q8_register_down_1":"phone_q8_register_down_4";static bool log=false;if(!log){log=true;puts("register_hc_down=1");}}
                     ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,fn));
                     for(int i=0;i<3;++i)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[i]),i);
                     ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),3);
                     ggml_metal_encoder_dispatch_threadgroups(ctx->enc,node->ne[0]/(reg?4:two_rows?2:1),1,1,wide && !two_rows && !reg?64:128,1,1);
-                    static int seen=0;if(!(seen&nt)){seen|=nt;printf("q8_hc_down_width=%u lanes=%d rows_per_group=%d\n",nt,wide?4:8,two_rows?2:1);}
+                    static unsigned seen=0;if(!(seen&(1u<<nt))){seen|=1u<<nt;printf("q8_hc_down_width=%u lanes=%d rows_per_group=%d\n",nt,wide?4:8,two_rows?2:1);}
                     break;
                 }
                 int groups=getenv("PHONE_HC_LANES")?atoi(getenv("PHONE_HC_LANES")):0;
@@ -1107,23 +1191,30 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             if(node->op_params[GGML_MAX_OP_PARAMS/4-1]==0x51425342){
                 uint32_t cfg[]={uint32_t(node->src[0]->ne[0]),uint32_t(node->src[0]->ne[1]),uint32_t(node->ne[1])};
                 if(node->src[5]){
-                    const uint32_t tile=cfg[2]==4 && atoi(getenv("PHONE_LOSSLESS_SSM"))==2 ? 4 : 1;
-                    ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,tile==4?"phone_lossless_state_4":"phone_lossless_state_1"));
+                    const uint32_t tile=(cfg[2]>=2 && cfg[2]<=5 && atoi(getenv("PHONE_LOSSLESS_SSM"))==2) ? cfg[2] : 1;
+                    char state_fn[32];snprintf(state_fn,sizeof(state_fn),"phone_lossless_state_%u",tile);
+                    ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,state_fn));
                     ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[5]),0);
                     for(int j=2;j<=4;++j)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[j]),j-1);
                     ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),4);
                     ggml_metal_encoder_set_bytes(ctx->enc,cfg,sizeof(cfg),5);
                     ggml_metal_encoder_dispatch_threadgroups(ctx->enc,cfg[1]/4,cfg[2]/tile,1,128,1,1);
-                    static unsigned seen=0;if(!(seen&cfg[2])){seen|=cfg[2];printf("lossless_state_positions=%u tile=%u\n",cfg[2],tile);}
+                    static unsigned seen=0;if(!(seen&(1u<<cfg[2]))){seen|=1u<<cfg[2];printf("lossless_state_positions=%u tile=%u\n",cfg[2],tile);}
                     break;
                 }
-                ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,node->src[0]->type==GGML_TYPE_F32?"phone_ssm_gates_f32":"phone_ssm_gates"));
+                const bool batched_ssm=cfg[2]>=2 && cfg[2]<=5;
+                char ssm_fn[40]="phone_ssm_gates";
+                if(node->src[0]->type==GGML_TYPE_F32){
+                    if(batched_ssm)snprintf(ssm_fn,sizeof(ssm_fn),"phone_ssm_gates_f32_batch_%u",cfg[2]);
+                    else strcpy(ssm_fn,"phone_ssm_gates_f32");
+                }else if(batched_ssm)snprintf(ssm_fn,sizeof(ssm_fn),"phone_ssm_gates_batch_%u",cfg[2]);
+                ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,ssm_fn));
                 for(int i=0;i<5;++i)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[i]),i);
                 ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),5);
                 ggml_metal_encoder_set_bytes(ctx->enc,cfg,sizeof(cfg),6);
-                ggml_metal_encoder_dispatch_threadgroups(ctx->enc,cfg[1]/4,node->ne[1],1,128,1,1);
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc,cfg[1]/4,batched_ssm?1:node->ne[1],1,128,1,1);
                 static unsigned widths=0;
-                if(!(widths&(1u<<cfg[2]))){widths|=1u<<cfg[2];printf("ssm_gates_active=1 rows=%u\n",cfg[2]);}
+                if(!(widths&(1u<<cfg[2]))){widths|=1u<<cfg[2];printf("ssm_gates_active=1 rows=%u batched=%d\n",cfg[2],int(batched_ssm));}
                 break;
             }
             if(node->op_params[GGML_MAX_OP_PARAMS/4-1]==0x51424759){
@@ -1267,9 +1358,13 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 int tokens=1;
                 const char *fn="phone_conv_qk";
                 if(node->src[0]->nb[0]!=4){
-                    GGML_ASSERT(node->ne[1]==4 && node->src[0]->nb[1]==4 && node->src[0]->nb[0]==4*node->ne[0]);
-                    tokens=atoi(getenv("PHONE_CONV_VIEW"));
-                    GGML_ASSERT(tokens==1 || tokens==2 || tokens==4);
+                    GGML_ASSERT(node->src[0]->nb[1]==4 && node->src[0]->nb[0]==4*node->ne[0]);
+                    if(const char *cv=getenv("PHONE_CONV_VIEW"); cv && node->ne[1]==4){
+                        tokens=atoi(cv);
+                    }else{
+                        tokens=(node->ne[1]%4==0)?4:((node->ne[1]%2==0)?2:1);
+                    }
+                    GGML_ASSERT((tokens==1 || tokens==2 || tokens==4) && node->ne[1]%tokens==0);
                     fn=tokens==1?"phone_conv_view_1":tokens==2?"phone_conv_view_2":"phone_conv_view_4";
                     static bool seen=false;if(!seen){seen=true;printf("replay_conv_view_rows=%d\n",tokens);}
                 }
@@ -1279,7 +1374,38 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_bytes(ctx->enc,cfg,sizeof(cfg),3);
                 ggml_metal_encoder_set_bytes(ctx->enc,node->op_params+9,4,4);
                 ggml_metal_encoder_dispatch_threadgroups(ctx->enc,node->ne[0]/128,node->ne[1]/tokens,1,32,1,1);
-                static bool seen[9]={};if(!seen[node->ne[1]]){seen[node->ne[1]]=true;printf("conv_qk_active=1 rows=%d\n",int(node->ne[1]));}break;
+                static bool seen[9]={};if(node->ne[1]<9 && !seen[node->ne[1]]){seen[node->ne[1]]=true;printf("conv_qk_active=1 rows=%d\n",int(node->ne[1]));}break;
+            }
+            if(node->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]==0x44464356){
+                auto *h=node->src[0],*d=node->src[1],*b=node->src[2];
+                uint32_t cfg[]={uint32_t(node->ne[0]),uint32_t(node->op_params[8]),uint32_t(node->op_params[9]),
+                                uint32_t(node->op_params[10]),uint32_t(node->op_params[11]),
+                                uint32_t(h->nb[1]/sizeof(float)),uint32_t(d->nb[1]/sizeof(float)),uint32_t(node->op_params[12])};
+                ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,"phone_dflash2_conv"));
+                ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(h),0);
+                ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(d),1);
+                ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(b),2);
+                ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),3);
+                ggml_metal_encoder_set_bytes(ctx->enc,cfg,sizeof(cfg),4);
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc,(cfg[0]+127)/128,node->ne[1],1,128,1,1);
+                static bool seen=false;if(!seen){seen=true;puts("dflash2_fused_conv=1");}
+                break;
+            }
+            if(node->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]==0x4446534c){
+                auto *logits=node->src[0],*gate=node->src[3];
+                uint32_t softcap_bits=0;
+                memcpy(&softcap_bits,&node->op_params[9],sizeof(uint32_t));
+                uint32_t cfg[]={
+                    uint32_t(node->ne[0]),uint32_t(node->ne[1]),uint32_t(node->op_params[8]),
+                    uint32_t(logits->nb[1]/sizeof(float)),uint32_t(gate->nb[1]/sizeof(float)),softcap_bits
+                };
+                ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,"phone_dflash2_selector"));
+                for(int i=0;i<6;++i)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[i]),i);
+                ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),6);
+                ggml_metal_encoder_set_bytes(ctx->enc,cfg,sizeof(cfg),7);
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc,node->ne[1],1,1,256,1,1);
+                static bool seen=false;if(!seen){seen=true;puts("dflash2_fused_selector=1");}
+                break;
             }
             if(node->op_params[GGML_MAX_OP_PARAMS/sizeof(int32_t)-1]==0x51425347){
                 auto *x=node->src[0],*g=node->src[1];
@@ -1307,7 +1433,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     auto map=ggml_metal_get_buffer_id(ids);const bool compact=getenv("PHONE_INDIRECT_GROUPS");
                     int map_stride=ctx->gate_phase==1?64:ctx->gate_phase==2?80:compact?32:16;
                     map.offs+=node->ne[2]*map_stride*sizeof(float);
-                    if(getenv("PHONE_GATE_VECTOR_SINGLE") && node->ne[2]==4 && !ctx->gate_phase && !compact){
+                    if(getenv("PHONE_GATE_VECTOR_SINGLE") && node->ne[2]<=5 && !ctx->gate_phase && !compact){
                         ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,"phone_gate_vector_single_group"));
                         ggml_metal_encoder_set_buffer(ctx->enc,gate,0);
                         ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(x),1);
@@ -1442,7 +1568,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                         fn=config==24?"phone_gate_word4_k2":config==28?"phone_gate_word8_k2":config==48?"phone_gate_word8_k4":"phone_gate_word8";
                         static bool seen=false;if(!seen){seen=true;printf("gate_word_mma=%d\n",config);}
                     }
-                    if(const char *mode=getenv("PHONE_GATE_SINGLE_WIDTH");mode && node->ne[2]==4){
+                    if(const char *mode=getenv("PHONE_GATE_SINGLE_WIDTH");mode && node->ne[2]<=5){
                         int width=atoi(mode);GGML_ASSERT(width==8 || width==16);
                         fn=width==8?"phone_gate_single8":"phone_gate_single16";rows=32/width;kparts=1;
                         static bool seen=false;if(!seen){seen=true;printf("gate_single_width=%d\n",width);}
@@ -1616,7 +1742,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     break;
                 }
                 if(const char *opt=getenv("PHONE_HC_ROWS");opt && node->src[0]->type==GGML_TYPE_Q8_0 && width==2048 &&
-                   (node->ne[1]==1 || node->ne[1]==3 || node->ne[1]==4 || node->ne[1]==5)){
+                   node->ne[1]>=1 && node->ne[1]<=5){
                     const int positions=node->ne[1];
                     int rows=atoi(opt);
                     if(positions==4){if(rows!=2 && rows!=8)rows=4;}
@@ -1643,20 +1769,20 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 }
                 if(node->src[0]->type==GGML_TYPE_Q8_0){
                     const int positions=node->ne[1];
-                    GGML_ASSERT((positions==1 || positions==4 || positions==8) && width==2048);
+                    GGML_ASSERT(((positions>=1 && positions<=5) || positions==8) && width==2048);
+                    static const char *const hc_words[6]={nullptr,"one","two","three","four","five"};
                     char name[48];
-                    snprintf(name,sizeof(name),"%s",positions==1?"phone_q8_hc_one":"phone_q8_hc_four");
-                    if(getenv("PHONE_Q8_LANE_SIGMOID")){
+                    snprintf(name,sizeof(name),"phone_q8_hc_%s",positions==8?"eight":hc_words[positions]);
+                    if(getenv("PHONE_Q8_LANE_SIGMOID") && (positions==1 || positions==4)){
                         snprintf(name,sizeof(name),"%s",positions==1?"phone_q8_hc_lane_one":"phone_q8_hc_lane_four");
                         static int logged=0;if(!(logged&positions)){logged|=positions;printf("q8_lane_sigmoid_positions=%d\n",positions);}
                     }
-                    if(const char *opt=getenv("PHONE_Q8_HC_SPLIT")){
+                    if(const char *opt=getenv("PHONE_Q8_HC_SPLIT");opt && (positions==1 || positions==4)){
                         const int shape=atoi(opt);
                         GGML_ASSERT(shape==22 || shape==41 || shape==48);
                         snprintf(name,sizeof(name),"phone_q8_split_%d_%d",positions,shape);
                         static int seen=0;if(!(seen&positions)){seen|=positions;printf("q8_hc_split_width=%d shape=%d\n",positions,shape);}
                     }
-                    if(positions==8)snprintf(name,sizeof(name),"phone_q8_hc_eight");
                     const bool matrix=positions==4 && getenv("PHONE_Q8_HC_MMA");
                     if(matrix){
                         snprintf(name,sizeof(name),"phone_q8_up_matrix_four");
@@ -1665,14 +1791,14 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     const bool cached=!matrix && getenv("PHONE_Q8_CACHED_MIX");
                     if(cached){
                         snprintf(name,sizeof(name),"phone_q8_cached_mix_%d",positions);
-                        static int seen=0;
-                        if(!(seen&positions)){seen|=positions;printf("cached_hc_mix=%d\n",positions);}
+                        static unsigned seen=0;
+                        if(!(seen&(1u<<positions))){seen|=1u<<positions;printf("cached_hc_mix=%d\n",positions);}
                     }
                     ggml_metal_encoder_set_pipeline(ctx->enc,phone_kernel(ctx->lib,name));
                     for(int i=0;i<3;++i)ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node->src[i]),i);
                     ggml_metal_encoder_set_buffer(ctx->enc,ggml_metal_get_buffer_id(node),3);
                     ggml_metal_encoder_dispatch_threadgroups(ctx->enc,width/((matrix || cached)?8:4),1,1,cached?256:128,1,1);
-                    static int seen=0;if(!(seen&positions)){seen|=positions;printf("q8_hc_mix_width=%d\n",positions);}
+                    static unsigned seen=0;if(!(seen&(1u<<positions))){seen|=1u<<positions;printf("q8_hc_mix_width=%d\n",positions);}
                     break;
                 }
                 if(node->src[0]->type==GGML_TYPE_BF16){
@@ -3715,6 +3841,13 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         group_rows=threads_y;
         const int nt=op->src[2]->ne[2];static int seen=0;if(!(seen&nt)){seen|=nt;printf("staged_state_positions=%d groups=%d\n",nt,threads_y);}
     }
+    const bool chunk16 = op->src[0]->type == GGML_TYPE_F32 && nsg == 4 && ne20 == 128 && op->src[3]->ne[0] == 1 &&
+        ggml_get_op_params_i32(op, 0) == 1 && ggml_get_op_params_i32(op, 2) == 0 && op->src[2]->ne[2] >= 16 &&
+        op->op_params[3] == 0 && !getenv("PHONE_DISABLE_CHUNK_GDN");
+    if (chunk16) {
+        group_rows = 32;
+        threads_y  = 4;
+    }
     ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/group_rows, op->src[2]->ne[1], op->src[2]->ne[3], 32, threads_y, 1);
 
     return n_fuse;
@@ -4926,8 +5059,9 @@ static bool phone_head_matvec(ggml_metal_op_t ctx, ggml_tensor * op) {
     const ggml_tensor * w = op->src[0], * x = op->src[1];
     // PHONE_Q4_STAGE_ALL=1: also send every other k=2048 Q4_0 matvec with 2..5 positions and at
     // least 2048 rows (draft FFN/attention, target qkv/gate) through the staged head kernel.
-    const bool stage_all = getenv("PHONE_Q4_STAGE_ALL") && getenv("PHONE_HEAD_STAGE") && w->type == GGML_TYPE_Q4_0 &&
-        w->ne[0] == 2048 && w->ne[1] >= 2048 && x->ne[1] >= 2 && x->ne[1] <= 5;
+    const bool stage_all = ((getenv("PHONE_Q4_STAGE_ALL") && getenv("PHONE_HEAD_STAGE") && w->ne[0] == 2048) ||
+        (getenv("PHONE_Q4_STREAM_ALL") && getenv("PHONE_HEAD_STREAM") && w->ne[0] % 32 == 0)) &&
+        w->type == GGML_TYPE_Q4_0 && w->ne[1] >= 1024 && x->ne[1] >= 2 && x->ne[1] <= 5;
     if (!opt || w->type != GGML_TYPE_Q4_0 || x->type != GGML_TYPE_F32 ||
         (!stage_all && w->ne[1] < (w->view_src || !strcmp(w->name, "output.weight") ? 16384 : 100000)) ||
         ggml_get_src_scale(op, 0) != nullptr || w->ne[2] != 1 || x->ne[2] != 1 || op->ne[2] != 1 ||
@@ -4953,8 +5087,6 @@ static bool phone_head_matvec(ggml_metal_op_t ctx, ggml_tensor * op) {
     if (const char * comma = strchr(opt, ',')) nsg = std::max(1, std::min(8, atoi(comma + 1)));
     if (nt != 4 || (nr0 != 2 && nr0 != 8)) nr0 = 4;
     char name[48]; snprintf(name, sizeof(name), "phone_q4_head_%d_%d", nt, nr0);
-    // nt==2 has only the streamed and the staged (k==2048) instances.
-    if (nt == 2 && !getenv("PHONE_HEAD_STREAM") && !(getenv("PHONE_HEAD_STAGE") && w->ne[0] == 2048)) return false;
     if (getenv("PHONE_HEAD_STREAM") && nt >= 2) {
         // streaming head: 4 rows per SIMD group, 8 SIMD groups per threadgroup
         nr0 = 4; nsg = 8;
@@ -5204,15 +5336,16 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             return 1;
         }
 
-        const char *strip_setting=ne21==5?getenv("PHONE_DOWN_STRIP_FIVE"):getenv("PHONE_DOWN_STRIP");
-        if(const char *setting=strip_setting;setting && ne00==512 && (ne21==4 || ne21==5) &&
-           getenv("PHONE_STATIC_GROUPS") && !getenv("PHONE_INDIRECT_GROUPS") && !ctx->down_phase){
+        const char *strip_setting=ne21==5?(getenv("PHONE_DOWN_STRIP_FIVE")?getenv("PHONE_DOWN_STRIP_FIVE"):getenv("PHONE_DOWN_STRIP")):getenv("PHONE_DOWN_STRIP");
+        if(const char *setting=strip_setting;setting && ne00==512 && ne21>=2 && ne21<=5 &&
+           getenv("PHONE_STATIC_GROUPS") && !getenv("PHONE_INDIRECT_GROUPS")){
             const int mode=atoi(setting),groups=mode/1000,width=(mode/10)%100,rows=mode%10;
-            if((width==8 || width==16 || width==32) && (rows==2 || rows==4) && (groups==2 || groups==4 || groups==8) && (ne01*width)%(32*groups*rows)==0){
+            if((width==8 || width==16 || width==32) && (rows==2 || rows==4) && !(ne21==5 && width==32 && rows==4) && !(ne21==5 && width==8 && rows==4) &&
+               (groups==2 || groups==4 || groups==8) && (ne01*width)%(32*groups*rows)==0){
                 char name[40];
-                snprintf(name,sizeof(name),"phone_down_strip_%d_%d_%d",int(ne21),width,rows);
+                snprintf(name,sizeof(name),"phone_down_strip_%d_%d_%d",ne21==5?5:4,width,rows);
                 uint32_t stripe=getenv("PHONE_EXPERT_ORDER")?uint32_t(atoi(getenv("PHONE_EXPERT_ORDER"))):0;
-                if(stripe && width==16 && rows==2 && (ne01*width/(32*groups*rows))%stripe==0){
+                if(ne21==4 && stripe && width==16 && rows==2 && (ne01*width/(32*groups*rows))%stripe==0){
                     snprintf(name,sizeof(name),"phone_ordered_strip_%d",int(ne21));
                     ggml_metal_encoder_set_bytes(enc,&stripe,sizeof(stripe),5);
                     static int seen=0;if(!(seen&ne21)){seen|=ne21;printf("expert_tile_stripe=%u positions=%d\n",stripe,int(ne21));}
@@ -5223,9 +5356,15 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_buffer(enc,map,2);
                 ggml_metal_encoder_set_buffer(enc,bid_dst,3);
                 ggml_metal_encoder_set_bytes(enc,s,sizeof(s),4);
-                ggml_metal_encoder_dispatch_threadgroups(enc,ne01*width/(32*groups*rows),ne20*ne21,1,32*groups,1,1);
+                const int strip_tiles=ne01*width/(32*groups*rows);
+                if(ctx->down_phase && getenv("PHONE_COMPACT_HOT_GATE")){
+                    auto args=bid_src2;args.offs+=(ctx->down_phase==1?48:64)*ne21*sizeof(float);
+                    phone_dispatch_expert_width(enc,args,ne21,strip_tiles,32*groups);
+                }else{
+                    ggml_metal_encoder_dispatch_threadgroups(enc,strip_tiles,ne20*ne21,1,32*groups,1,1);
+                }
                 ++phone_group_calls;
-                static int seen=0; if(!(seen&(1<<ne21))){seen|=1<<ne21;printf("down_strip_shape=%d positions=%d\n",mode,int(ne21));}
+                static int seen=0; if(!(seen&(1<<ne21))){seen|=1<<ne21;printf("down_strip_shape=%d positions=%d phase=%d\n",mode,int(ne21),ctx->down_phase);}
                 return 1;
             }
         }
@@ -5416,14 +5555,78 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         //    default: break;
         //}
 
-        // extra buffers for intermediate id mapping
+        // extra buffers for intermediate id mapping (reuse peer gate/up map0 when paired by the next GLU consumer)
         ggml_metal_buffer_id bid_tpe = bid_dst;
         bid_tpe.offs += ggml_nbytes(op);
 
         ggml_metal_buffer_id bid_ids = bid_tpe;
         bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
 
-        {
+        bool reuse_peer_map0 = false;
+        const ggml_tensor * id_src = op->src[2];
+        const bool src2_from_argsort = id_src && (id_src->op == GGML_OP_ARGSORT ||
+            (id_src->op == GGML_OP_VIEW && id_src->view_src && id_src->view_src->op == GGML_OP_ARGSORT));
+        if (src2_from_argsort) {
+            const ggml_tensor * next_node = ctx->next_gf_node(idx);
+            const ggml_tensor * peer = nullptr;
+            // Only src[1] (the second projection, up_exps) reuses src[0] (gate_exps), guaranteeing
+            // src[0] always executed kernel_mul_mm_id_map0 itself.
+            if (next_node && (next_node->op == GGML_OP_GLU || next_node->op == GGML_OP_MUL) &&
+                next_node->src[1] == op) {
+                peer = next_node->src[0];
+            }
+            if (peer && peer != op && peer->op == GGML_OP_MUL_MAT_ID &&
+                peer->src[2] == op->src[2] && peer->src[0] && peer->src[0]->ne[2] == ne02 &&
+                peer->ne[1] == ne20 && peer->ne[2] == ne21 &&
+                ggml_metal_op_mul_mat_id_use_mm(peer, props_dev->has_simdgroup_mm)) {
+                bid_tpe = ggml_metal_get_buffer_id(peer);
+                bid_tpe.offs += ggml_nbytes(peer);
+                bid_ids = bid_tpe;
+                bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(peer);
+                reuse_peer_map0 = true;
+            }
+            // Also reuse src[0]'s (bid_tpe, bid_ids) on down_exps immediately after GLU when no
+            // intervening tensor allocation overlaps src[0]'s extra map0 tail.
+            if (!reuse_peer_map0 && op->src[1] && op->src[1]->op == GGML_OP_GLU) {
+                const ggml_tensor * glu = op->src[1];
+                const ggml_tensor * prev_node = ctx->prev_gf_node(idx);
+                if (!prev_node) {
+                    prev_node = g_phone_prev_split_tail.load(std::memory_order_relaxed);
+                }
+                const ggml_tensor * p0 = glu->src[0];
+                const ggml_tensor * p1 = glu->src[1];
+                if (prev_node == glu && p0 && p1 && p0 != op && p0 != p1 &&
+                    p0->op == GGML_OP_MUL_MAT_ID && p0->src[2] == op->src[2] &&
+                    p0->src[0] && p0->src[0]->ne[2] == ne02 &&
+                    p0->ne[1] == ne20 && p0->ne[2] == ne21 &&
+                    ggml_metal_op_mul_mat_id_use_mm(p0, props_dev->has_simdgroup_mm)) {
+                    ggml_metal_buffer_id p0_tpe = ggml_metal_get_buffer_id(p0);
+                    p0_tpe.offs += ggml_nbytes(p0);
+                    const size_t p0_extra_tpe = ggml_metal_op_mul_mat_id_extra_tpe(p0);
+                    const size_t p0_map_bytes = p0_extra_tpe + ggml_metal_op_mul_mat_id_extra_ids(p0);
+                    const size_t p0_end = p0_tpe.offs + p0_map_bytes;
+                    auto disjoint = [&](const ggml_tensor * t, size_t extra) -> bool {
+                        if (!t) return true;
+                        const ggml_metal_buffer_id b = ggml_metal_get_buffer_id(t);
+                        if (b.metal != p0_tpe.metal) return true;
+                        const size_t t_end = b.offs + ggml_nbytes(t) + extra;
+                        return (t_end <= p0_tpe.offs) || (p0_end <= b.offs);
+                    };
+                    const size_t p1_extra = (p1->op == GGML_OP_MUL_MAT_ID)
+                        ? (ggml_metal_op_mul_mat_id_extra_tpe(p1) + ggml_metal_op_mul_mat_id_extra_ids(p1)) : 0;
+                    const size_t op_extra = ggml_metal_op_mul_mat_id_extra_tpe(op) + ggml_metal_op_mul_mat_id_extra_ids(op);
+                    if (disjoint(p1, p1_extra) && disjoint(p1->src[0], 0) &&
+                        disjoint(glu, 0) && disjoint(op->src[0], 0) && disjoint(op, op_extra)) {
+                        bid_tpe = p0_tpe;
+                        bid_ids = p0_tpe;
+                        bid_ids.offs += p0_extra_tpe;
+                        reuse_peer_map0 = true;
+                    }
+                }
+            }
+        }
+
+        if (!reuse_peer_map0) {
             ggml_metal_kargs_mul_mm_id_map0 args = {
                 ne10,
                 ne11, // n_expert_used (bcast)
@@ -5453,8 +5656,9 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02, 1, 1);
         }
 
-        // zero the rows that no expert owns - disjoint from what kernel_mul_mm_id writes
-        {
+        // zero the rows that no expert owns - disjoint from what kernel_mul_mm_id writes.
+        // top-k argsort indices are strictly in [0, ne02 - 1] and can never be -1.
+        if (!src2_from_argsort) {
             ggml_metal_kargs_mul_mm_id_zero args = {
                 /*.ne0  =*/ ne0,
                 /*.nb1  =*/ nb1,
@@ -5472,8 +5676,10 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, ne20, ne21, 1, 32, 1, 1);
         }
 
-        // this barrier is always needed because the next kernel has to wait for the id maps to be computed
-        ggml_metal_op_concurrency_reset(ctx);
+        if (!reuse_peer_map0) {
+            // this barrier is always needed because the next kernel has to wait for the id maps to be computed
+            ggml_metal_op_concurrency_reset(ctx);
+        }
 
         {
             auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);

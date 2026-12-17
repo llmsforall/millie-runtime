@@ -451,6 +451,37 @@ void phone_io_submit(struct ggml_tensor **banks,const size_t *dst,void **files,c
     }
 }
 
+#import <os/lock.h>
+static os_unfair_lock phone_prefill_ring_lock = OS_UNFAIR_LOCK_INIT;
+static id<MTLCommandBuffer> phone_prefill_slot_cmd[3] = { nil, nil, nil };
+extern int phone_take_consumed_prefill_ring_slot(void);
+
+static void phone_record_prefill_ring_cmd(id<MTLCommandBuffer> cmd_buf) {
+    const int slot = phone_take_consumed_prefill_ring_slot();
+    if (slot >= 0 && slot < 3 && cmd_buf != nil) {
+        [cmd_buf retain];
+        id<MTLCommandBuffer> old = nil;
+        os_unfair_lock_lock(&phone_prefill_ring_lock);
+        old = phone_prefill_slot_cmd[slot];
+        phone_prefill_slot_cmd[slot] = cmd_buf;
+        os_unfair_lock_unlock(&phone_prefill_ring_lock);
+        if (old) [old release];
+    }
+}
+
+void phone_wait_prefill_ring_slot(int slot) {
+    if (slot < 0 || slot >= 3) return;
+    id<MTLCommandBuffer> cmd = nil;
+    os_unfair_lock_lock(&phone_prefill_ring_lock);
+    cmd = phone_prefill_slot_cmd[slot];
+    phone_prefill_slot_cmd[slot] = nil;
+    os_unfair_lock_unlock(&phone_prefill_ring_lock);
+    if (cmd) {
+        [cmd waitUntilCompleted];
+        [cmd release];
+    }
+}
+
 void * phone_shared_prefill_dst(const struct ggml_tensor *t){
     struct ggml_metal_buffer_id b=ggml_metal_get_buffer_id(t);
     id<MTLBuffer> metal=b.metal;
@@ -822,16 +853,24 @@ static enum ggml_status phone_serve(ggml_metal_t ctx,id<MTLCommandBuffer> cmd,ui
                         struct ggml_tensor actual=phone_shared_tensor(nodes[l]->src[0]);
                         int64_t start=timed?ggml_time_us():0;
                         if(tracked)tracked[l].actual=ggml_time_us();
-                        b->rows(b->state,actual.data,ctx->phone_maps[l].contents,(int)actual.ne[1],0);
+                        const bool async_late=ctx->late_gate_layer[l];
+                        b->rows(b->state,actual.data,ctx->phone_maps[l].contents,(int)actual.ne[1],async_late?2:0);
                         if(tracked)tracked[l].selected=ggml_time_us();
                         if(timed){++phone_fallback_count;phone_service_fallback+=ggml_time_us()-start;}
-                        if(ctx->late_gate_layer[l]){
-                            int32_t *maps=(int32_t*)ctx->phone_maps[l].contents;
-                            for(int k=0;k<256;++k)maps[256*actual.ne[1]+k]=1;
+                        if(async_late){
                             ctx->phone_map_ready[l].signaledValue=seq;
                         }
                         phone_release_projection(ctx,b,seq,workers);
-                        if(tracked)tracked[l].released=ggml_time_us();ctx->phone_ready[l].signaledValue=seq;
+                        if(!async_late || b->ready(b->state)){
+                            if(tracked)tracked[l].released=ggml_time_us();
+                            ctx->phone_ready[l].signaledValue=seq;
+                        }else{
+                            dispatch_group_async(workers,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                                b->wait_reads(b->state);
+                                if(tracked)tracked[l].released=ggml_time_us();
+                                ctx->phone_ready[l].signaledValue=seq;
+                            });
+                        }
                     }
                     continue;
                 }
@@ -1754,6 +1793,12 @@ static enum ggml_status phone_pipeline_graph(ggml_metal_t ctx,struct ggml_cgraph
                     id<MTLSharedEvent> event=ctx->history_progress;
                     uint64_t ready=(++ctx->history_ticket)*2;
                     [cmd encodeSignalEvent:event value:ready];
+                    id<MTLCommandBuffer> producer=cmd;
+                    if(getenv("PHONE_HISTORY_ASYNC") || (prefill_read && getenv("PHONE_ASYNC_ARCHIVE_PREFILL"))){
+                        [cmd commit];
+                        if(!launched){launched=true;begin_service(cmd);}
+                        cmd=[queue commandBuffer];[batches addObject:cmd];
+                    }
                     dispatch_queue_t host_queue=dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0);
                     if(getenv("PHONE_HISTORY_SERIAL_SERVICE") || (prefill_read && getenv("PHONE_ASYNC_ARCHIVE_PREFILL"))){
                         // The GPU consumes gathers in layer order. Queue the next
@@ -1767,8 +1812,12 @@ static enum ggml_status phone_pipeline_graph(ggml_metal_t ctx,struct ggml_cgraph
                         host_queue=ctx->history_service;
                     }
                     dispatch_group_async(service,host_queue,^{
-                        while(![event waitUntilSignaledValue:ready timeoutMS:5]){
-                            if(cmd.status==MTLCommandBufferStatusError){event.signaledValue=ready+1;return;}
+                        const int64_t wait_start=ggml_time_us();
+                        while(event.signaledValue<ready){
+                            if(producer.status==MTLCommandBufferStatusError){event.signaledValue=ready+1;return;}
+                            if(ggml_time_us()-wait_start>=1500){
+                                [event waitUntilSignaledValue:ready timeoutMS:2];
+                            }
                         }
                         phone_read_attention_history(node);
                         event.signaledValue=ready+1;
@@ -2115,9 +2164,10 @@ static enum ggml_status phone_pipeline_graph(ggml_metal_t ctx,struct ggml_cgraph
         phone_exec_us+=ggml_time_us()-graph_start;
         for(id<MTLCommandBuffer> batch in batches){
             if(batch.status!=MTLCommandBufferStatusCompleted)return GGML_STATUS_FAILED;
+            const double gpu_sec=(batch.GPUStartTime>0.0 && batch.GPUEndTime>batch.GPUStartTime)?(batch.GPUEndTime-batch.GPUStartTime):0.0;
             if(sample && [batch.label hasPrefix:@"probe_"])
-                printf("gpu_scope=%s usec=%.2f\n",batch.label.UTF8String,1e6*(batch.GPUEndTime-batch.GPUStartTime));
-            phone_gpu_us+=(uint64_t)(1e6*(batch.GPUEndTime-batch.GPUStartTime));
+                printf("gpu_scope=%s usec=%.2f\n",batch.label.UTF8String,1e6*gpu_sec);
+            if(gpu_sec>0.0)phone_gpu_us+=(uint64_t)(1e6*gpu_sec);
         }
         if(replayed_programs){static bool seen=false;if(!seen){seen=true;printf("reused_encoding_segments=%u\n",replayed_programs);}}
         if(folded && service_status==GGML_STATUS_SUCCESS && cmd.status==MTLCommandBufferStatusCompleted){
@@ -2129,7 +2179,7 @@ static enum ggml_status phone_pipeline_graph(ggml_metal_t ctx,struct ggml_cgraph
             for(int i=gf->n_nodes-1;i>=0;--i){
                 const struct ggml_tensor *node=gf->nodes[i];
                 if(node->type==GGML_TYPE_F32 && node->ne[0]>=32000 &&
-                   ((shared_logits && (node->ne[1]==1 || node->ne[1]==4)) || (shared_verify_logits && node->ne[1]==5)) &&
+                   ((shared_logits && (node->ne[1]==1 || node->ne[1]==4)) || (shared_verify_logits && node->ne[1]>=1 && node->ne[1]<=5)) &&
                    ggml_is_contiguous(node) && !strcmp(node->name,"result_output")){
                     ctx->completed_logits=node;break;
                 }
@@ -2321,6 +2371,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             static NSMutableDictionary *prof_ms=nil;static int prof_graphs=0;
             bool prof=false;
             if(getenv("PHONE_DRAFT_PROFILE"))for(int k=0;k<gf->n_nodes;++k)if(gf->nodes[k]->op==GGML_OP_TOP_K){prof=true;break;}
+            const bool prefill_prof=getenv("PHONE_PREFILL_PROFILE")!=NULL && gf->n_nodes>0;
+            if(prefill_prof)prof=true;
             if(prof && !prof_ms)prof_ms=[[NSMutableDictionary alloc] init];
             // PHONE_DRAFT_GPU_TIME=1: sum the GPU time of the draft graph's command buffers (no serialization).
             static double gpu_ms_total=0;static int gpu_graphs=0;
@@ -2357,13 +2409,18 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 if(gpu_time)[cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> b){gpu_ms_total+=(b.GPUEndTime-b.GPUStartTime)*1000.0;}];
                 [cmd_buf commit];
+                phone_record_prefill_ring_cmd(cmd_buf);
 
                 if(prof){
                     [cmd_buf waitUntilCompleted];
                     const struct ggml_tensor *head=gf->nodes[i0];
-                    char key[160];const char *w=head->src[0]?head->src[0]->name:"";
+                    char key[160],wbuf[96];const char *w=head->src[0]?head->src[0]->name:"";
+                    const char *hash1=strchr(w,'#');
+                    if(hash1)w=hash1+1;
                     if(!strncmp(w,"blk.",4)){const char *dot=strchr(w+4,'.');if(dot)w=dot+1;}
-                    snprintf(key,sizeof(key),"%s n=%d %s ne=%lld,%lld",ggml_op_desc(head),i1-i0,w,(long long)head->ne[0],(long long)head->ne[1]);
+                    snprintf(wbuf,sizeof(wbuf),"%s",w);
+                    char *hash2=strchr(wbuf,'#');if(hash2)*hash2='\0';
+                    snprintf(key,sizeof(key),"%s n=%d %s ne=%lld,%lld",ggml_op_desc(head),i1-i0,wbuf,(long long)head->ne[0],(long long)head->ne[1]);
                     NSString *k=[NSString stringWithUTF8String:key];
                     prof_ms[k]=@([prof_ms[k] doubleValue]+(cmd_buf.GPUEndTime-cmd_buf.GPUStartTime)*1000.0);
                 }
@@ -2375,13 +2432,24 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 i0 = i1;
             }
-            if(prof && ++prof_graphs==40){
+            if(prof && !prefill_prof && ++prof_graphs==40){
                 double total=0;for(NSString *k in prof_ms)total+=[prof_ms[k] doubleValue];
                 NSArray *keys=[prof_ms keysSortedByValueUsingComparator:^NSComparisonResult(id a,id b){return [b compare:a];}];
                 printf("draft_profile graphs=%d total_ms_per_graph=%.2f\n",prof_graphs,total/prof_graphs);
                 for(NSString *k in keys)printf("draft_profile %7.3f ms %s\n",[prof_ms[k] doubleValue]/prof_graphs,k.UTF8String);
             }
+            if(prefill_prof && ++prof_graphs%202==0){
+                double total=0;for(NSString *k in prof_ms)total+=[prof_ms[k] doubleValue];
+                NSArray *keys=[prof_ms keysSortedByValueUsingComparator:^NSComparisonResult(id a,id b){return [b compare:a];}];
+                printf("prefill_gpu_profile splits=%d total_gpu_ms=%.2f\n",prof_graphs,total);
+                int shown=0;
+                for(NSString *k in keys){
+                    if(++shown>35)break;
+                    printf("prefill_gpu_op %8.2f ms %s\n",[prof_ms[k] doubleValue],k.UTF8String);
+                }
+            }
 
+            phone_note_metal_split_tail(gf);
             return GGML_STATUS_SUCCESS;
         }
 
@@ -2399,6 +2467,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             [cmd_buf enqueue];
 
             ctx->encode_async(n_cb);
+            phone_record_prefill_ring_cmd(cmd_buf);
         }
 
         // remember the command buffer for the next iteration
@@ -2427,6 +2496,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         }
 
         dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
+        phone_note_metal_split_tail(gf);
 
         // for debugging: block until graph is computed
         //[ctx->cmd_buf_last waitUntilCompleted];

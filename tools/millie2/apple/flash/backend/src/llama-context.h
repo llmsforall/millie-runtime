@@ -65,6 +65,7 @@ struct llama_context {
     void synchronize();
 #ifdef __APPLE__
     void phone_release_prompt_workspace();
+    void phone_reset_context_graphs();
 #endif
 
     const llama_model   & get_model()   const;

@@ -2202,16 +2202,16 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
+    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+        sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+        return false;
+    }
+
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
     } else {
         ggml_backend_synchronize(split_backend);
-    }
-
-    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
-        sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
-        return false;
     }
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
@@ -2294,8 +2294,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
+    const bool sched_prof = getenv("PHONE_SCHED_PROFILE") != NULL && sched->n_splits > 10;
+    uint64_t prof_copy_us = 0, prof_gpu_us = 0, prof_cpu_us = 0;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+        const int64_t t_sp0 = sched_prof ? ggml_time_us() : 0;
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -2332,6 +2335,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_sched_copy_input(sched, split, input);
             }
         }
+        const int64_t t_sp1 = sched_prof ? ggml_time_us() : 0;
 
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
@@ -2376,8 +2380,29 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
+        if (sched_prof) {
+            const int64_t t_sp2 = ggml_time_us();
+            prof_copy_us += (uint64_t)(t_sp1 - t_sp0);
+            if (ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                prof_gpu_us += (uint64_t)(t_sp2 - t_sp1);
+            } else {
+                prof_cpu_us += (uint64_t)(t_sp2 - t_sp1);
+                if (t_sp2 - t_sp1 >= 500) {
+                    const ggml_tensor * n0 = split->graph.n_nodes > 0 ? split->graph.nodes[0] : NULL;
+                    const ggml_tensor * nl = split->graph.n_nodes > 0 ? split->graph.nodes[split->graph.n_nodes - 1] : NULL;
+                    printf("sched_cpu_split split=%d nodes=%d ms=%.2f first=%s(%s) last=%s(%s)\n",
+                           split_id, split->graph.n_nodes, (t_sp2 - t_sp1)/1000.0,
+                           n0 ? ggml_op_name(n0->op) : "?", n0 ? n0->name : "?",
+                           nl ? ggml_op_name(nl->op) : "?", nl ? nl->name : "?");
+                }
+            }
+        }
 
         prev_backend_id = split_backend_id;
+    }
+    if (sched_prof) {
+        printf("sched_profile splits=%d copy_sync_ms=%.2f gpu_submit_ms=%.2f cpu_exec_ms=%.2f\n",
+               sched->n_splits, prof_copy_us / 1000.0, prof_gpu_us / 1000.0, prof_cpu_us / 1000.0);
     }
 
     return GGML_STATUS_SUCCESS;

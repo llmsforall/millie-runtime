@@ -22,6 +22,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <pthread.h>
@@ -38,6 +39,10 @@
 #include <string>
 #include <unordered_set>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
+#if TARGET_OS_IOS
+#include <os/proc.h>
+#endif
 #include <sys/mman.h>
 #include <aio.h>
 #include <mach/mach.h>
@@ -146,7 +151,7 @@ struct phone_router_state {
     uint64_t slot_epoch = 0;
     dispatch_group_t pending = nullptr;
     dispatch_group_t gate_reads=nullptr;
-    bool phase_winners=false, defer_down=false;
+    bool phase_winners=false, defer_down=false, late_gate_async=false;
     std::array<uint8_t,128> unfetched_down{};
     std::array<bool,256> early_down{};
     int frontier_step=0;
@@ -293,6 +298,7 @@ struct retained_expert_bank {
     std::vector<int> owners;
 };
 static std::array<retained_expert_bank,40> retained_experts;
+static std::array<retained_expert_bank,40> upgrade_donor_experts;
 
 extern "C" bool millie_flash_has_retained_slot_plan(const char *plan) {
     if (!plan || strlen(plan)!=2*retained_experts.size())return false;
@@ -311,8 +317,19 @@ extern "C" bool millie_flash_has_retained_slot_plan(const char *plan) {
     return true;
 }
 
-extern "C" void millie_flash_drop_retained_expert_banks() {
-    for(auto &saved:retained_experts)saved=retained_expert_bank{};
+extern "C" void phone_metal_buffer_set_residency(ggml_backend_buffer_t buffer, bool active) __attribute__((weak_import));
+
+extern "C" size_t millie_flash_drop_retained_expert_banks() {
+    size_t freed=0;
+    for(auto &saved:retained_experts){
+        if(saved.buffer)freed+=ggml_backend_buffer_get_size(saved.buffer.get());
+        saved=retained_expert_bank{};
+    }
+    for(auto &donor:upgrade_donor_experts){
+        if(donor.buffer)freed+=ggml_backend_buffer_get_size(donor.buffer.get());
+        donor=retained_expert_bank{};
+    }
+    return freed;
 }
 
 
@@ -326,6 +343,7 @@ static bool restore_expert_bank(phone_router_state &layer){
     if(!saved.buffer || saved.weights!=layer.weights || saved.owners.size()!=layer.slot_owner.size())return false;
     int previous=VM_PURGABLE_NONVOLATILE;
     if(!set_bank_purge_state(saved.buffer.get(),previous))return false;
+    if(phone_metal_buffer_set_residency)phone_metal_buffer_set_residency(saved.buffer.get(),true);
     ggml_free(layer.bank_context);
     layer.bank_context=saved.context.release();
     layer.bank_buffer=saved.buffer.release();
@@ -340,8 +358,12 @@ static void retain_expert_bank(phone_router_state &layer){
     if(!layer.reusable_seed_buffer || !layer.bank_buffer || !layer.combined_gate_up ||
        layer.tiled_down || layer.interleaved_gate || layer.bank_peer || layer.prefill_loaded_projections ||
        layer.edge_sources[0] || layer.page_down_storage || !layer.pinned_ranges.empty())return;
+    if(phone_metal_buffer_set_residency)phone_metal_buffer_set_residency(layer.bank_buffer,false);
     int state=VM_PURGABLE_VOLATILE;
-    if(!set_bank_purge_state(layer.bank_buffer,state))return;
+    if(!set_bank_purge_state(layer.bank_buffer,state)){
+        if(phone_metal_buffer_set_residency)phone_metal_buffer_set_residency(layer.bank_buffer,true);
+        return;
+    }
     auto &saved=retained_experts[layer.index];
     saved.buffer.reset(layer.bank_buffer);layer.bank_buffer=nullptr;
     saved.context.reset(layer.bank_context);layer.bank_context=nullptr;
@@ -531,7 +553,7 @@ static void phone_create_banks(phone_router_state & state) {
     }
     int physical=std::getenv("PHONE_EXTRA_SLOTS") ? capacity+std::atoi(std::getenv("PHONE_EXTRA_SLOTS")) : capacity;
     state.select_after_routing=std::getenv("PHONE_ROW_SELECTIVE")!=nullptr;
-    state.wait_one_slot=state.select_after_routing && std::getenv("PHONE_WAIT_ONE_SLOT");
+    state.wait_one_slot=state.select_after_routing && (std::getenv("PHONE_WAIT_ONE_SLOT")!=nullptr || std::getenv("PHONE_FLASH_PARTIAL_PREFETCH")!=nullptr);
     if(getenv("PHONE_BANK_PHASE") && state.gate_reads){
         GGML_ASSERT(getenv("PHONE_FULL_BANK") && !state.phase_winners);
         state.wait_one_slot=false;
@@ -601,6 +623,26 @@ static void phone_create_banks(phone_router_state & state) {
             getenv("PHONE_RETAIN_WEIGHTS") && getenv("PHONE_INITIAL_IO") && !getenv("PHONE_DEFER_DOWN") &&
             !getenv("PHONE_BANK_MEMORY") && !getenv("PHONE_GROW_BANKS");
         if(!state.reusable_seed_buffer || !restore_expert_bank(state))phone_allocate_bank_storage(state,physical);
+        if(state.index>0 && state.index<int(upgrade_donor_experts.size()) && upgrade_donor_experts[state.index].buffer){
+            auto donor=std::move(upgrade_donor_experts[state.index]);
+            if(state.prior_seed_owners.empty() && donor.buffer && donor.weights==state.weights &&
+               donor.combined!=nullptr && state.combined_gate_up!=nullptr &&
+               donor.banks[2]!=nullptr && state.banks[2]!=nullptr &&
+               !state.tiled_down && !state.interleaved_gate && !state.major_down &&
+               donor.owners.size()<=state.slot_owner.size()){
+                const size_t up_bytes=2*state.weights[0]->nb[2];
+                const size_t dn_bytes=state.weights[2]->nb[2];
+                for(size_t slot=0;slot<donor.owners.size();++slot){
+                    if(donor.owners[slot]<0)continue;
+                    memcpy(static_cast<char *>(state.combined_gate_up->data)+slot*state.combined_gate_up->nb[2],
+                           static_cast<const char *>(donor.combined->data)+slot*donor.combined->nb[2],up_bytes);
+                    memcpy(static_cast<char *>(state.banks[2]->data)+slot*state.banks[2]->nb[2],
+                           static_cast<const char *>(donor.banks[2]->data)+slot*donor.banks[2]->nb[2],dn_bytes);
+                }
+                state.prior_seed_owners=std::move(donor.owners);
+                state.prior_seed_owners.resize(state.slot_owner.size(),-1);
+            }
+        }
     }
 }
 
@@ -1091,7 +1133,14 @@ static bool phone_read_into_slot(const void * src,void * dest,size_t bytes,bool 
     GGML_ABORT("expert address outside registered GGUF mappings");
 }
 extern "C" void *phone_shared_prefill_dst(const ggml_tensor *);
-void *phone_prefilled_base(const ggml_tensor *t){return phone_shared_prefill_dst(t); }
+extern "C" void phone_bind_prefill_ring_buffer(const ggml_tensor *,ggml_backend_buffer_t,int);
+extern "C" void phone_wait_prefill_ring_slot(int);
+static const ggml_tensor *phone_last_prefilled_dst=nullptr;
+static void *phone_last_prefilled_ptr=nullptr;
+void *phone_prefilled_base(const ggml_tensor *t){
+    if(t && t==phone_last_prefilled_dst && phone_last_prefilled_ptr)return phone_last_prefilled_ptr;
+    return phone_shared_prefill_dst(t);
+}
 extern "C" void phone_flash_layer_seeds(int,uint8_t *,int);
 static void phone_refresh_prefill_bank(phone_router_state &state,int projection,const ggml_tensor *src,
                                       const char *staged,const std::vector<bool> &used){
@@ -1121,9 +1170,23 @@ static void phone_refresh_prefill_bank(phone_router_state &state,int projection,
     }
     auto *bank=state.banks[projection];
     const size_t bytes=src->nb[2], offset=projection==0 && state.combined_gate_up?bytes:0;
-    for(auto [expert,slot]:state.prefill_replacements){
-        GGML_ASSERT(used[expert]);
-        memcpy(static_cast<char *>(bank->data)+slot*bank->nb[2]+offset,staged+expert*bytes,bytes);
+    if(state.prefill_replacements.size()>=8 && !getenv("PHONE_PREFILL_LAYER_ARCHIVE")){
+        struct refresh_ctx { char * bank_base; size_t bank_stride; size_t offset; const char * staged; size_t bytes; const std::pair<int,int> * items; size_t count; size_t lanes; };
+        const size_t lanes=std::min<size_t>(4,state.prefill_replacements.size());
+        refresh_ctx ctx{static_cast<char *>(bank->data),bank->nb[2],offset,staged,bytes,state.prefill_replacements.data(),state.prefill_replacements.size(),lanes};
+        dispatch_apply_f(lanes,dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),&ctx,[](void *opaque,size_t lane){
+            const auto &c=*static_cast<const refresh_ctx *>(opaque);
+            const size_t b0=(c.count*lane)/c.lanes, b1=(c.count*(lane+1))/c.lanes;
+            for(size_t i=b0;i<b1;++i){
+                const auto [expert,slot]=c.items[i];
+                memcpy(c.bank_base+slot*c.bank_stride+c.offset,c.staged+expert*c.bytes,c.bytes);
+            }
+        });
+    }else{
+        for(auto [expert,slot]:state.prefill_replacements){
+            GGML_ASSERT(used[expert]);
+            memcpy(static_cast<char *>(bank->data)+slot*bank->nb[2]+offset,staged+expert*bytes,bytes);
+        }
     }
     state.prefill_loaded_projections|=1u<<projection;
     if(state.prefill_loaded_projections!=7)return;
@@ -1133,87 +1196,309 @@ static void phone_refresh_prefill_bank(phone_router_state &state,int projection,
     }
     state.prefill_loaded_projections=0;state.prefill_replacements.clear();
 }
-// Gate and down use the same routed expert IDs as up. Stage their missing
-// records while Metal consumes the previous projection.
+static bool phone_use_wired_prefill_ring(){
+#if TARGET_OS_IOS
+    return true;
+#else
+    if(const char *env=getenv("PHONE_PREFILL_RING"))return atoi(env)!=0;
+    static const bool ge_32gb=(uint64_t(sysconf(_SC_PHYS_PAGES))*uint64_t(getpagesize()))>=(32ULL<<30);
+    // When PHONE_GPU_BANK is deferred (e.g. 33.6K..128K layerArchive prefill), the 3.75 GiB decode
+    // banks are not resident during prefill and millie_flash_trim_prefill_reads() frees the ring
+    // before decode banks allocate, so <32 GB Macs safely get zero-copy ring speed without page eviction.
+    return ge_32gb || !getenv("PHONE_GPU_BANK");
+#endif
+}
+// On iOS and >=32 GB Macs, gate/up/down stage directly into a 3-slot shared Metal buffer ring
+// while Metal executes the previous projection (zero consume memcpy, zero intra-layer GPU drains).
+// On <32 GB Macs (e.g. 24 GB unified memory where 3.75 GiB decode banks coexist with the 15.2 GB
+// GGUF OS page cache), an unwired 144 MiB host read-ahead buffer avoids wiring 432 MiB out of the
+// unified page cache while still overlapping pread with GPU compute.
 struct prefill_read_ahead {
-    const ggml_tensor *weight=nullptr;
-    std::unique_ptr<uint8_t[]> bytes;
-    size_t capacity=0;
-    std::array<int,256> slots{};
+    struct copy_item { char * d; const char * s; };
+    struct ring_slot {
+        ggml_backend_buffer_t buf=nullptr;
+        char *base=nullptr;
+        size_t capacity=0;
+        const ggml_tensor *weight=nullptr;
+        std::array<bool,256> ready{};
+        std::array<bool,256> disk_mask{};
+        std::vector<copy_item> bank_items;
+        int n_lanes=6;
+        int slot_idx=0;
+    };
+    std::array<ring_slot,3> ring{};
+    int staged_slot=-1;
+    std::unique_ptr<uint8_t[]> host_buf;
+    size_t host_cap=0;
+    const ggml_tensor *host_weight=nullptr;
+    std::array<bool,256> host_ready{};
+    int host_lanes=6;
     dispatch_group_t pending=nullptr;
-    struct lane { prefill_read_ahead *reader; int index; };
-    std::array<lane,4> lanes{};
 
     void wait(){
-        if(weight)dispatch_group_wait(pending,DISPATCH_TIME_FOREVER);
-        weight=nullptr;
+        if(pending)dispatch_group_wait(pending,DISPATCH_TIME_FOREVER);
+    }
+    void cancel(){
+        wait();
+        staged_slot=-1;
+        host_weight=nullptr;
+        for(auto &r:ring)r.weight=nullptr;
     }
     void reset(){
-        wait();
-        if(pending){dispatch_release(pending);pending=nullptr;}
-        bytes.reset();capacity=0;
-    }
-    void start(const ggml_tensor *source,const std::vector<bool> &missing){
-        wait();
-        if(!source)return;
-        const size_t stride=source->nb[2];
-        const size_t count=std::count(missing.begin(),missing.end(),true);
-        if(!count || count*stride>48*1024*1024)return;
-        GGML_ASSERT(missing.size()==slots.size());
-        if(count*stride>capacity){
-            bytes.reset();capacity=0;
-            bytes.reset(new(std::nothrow) uint8_t[count*stride]);
-            if(!bytes)return;
-            capacity=count*stride;
+        cancel();
+        host_buf.reset();
+        host_cap=0;
+        phone_bind_prefill_ring_buffer(nullptr,nullptr,-1);
+        phone_last_prefilled_dst=nullptr;
+        phone_last_prefilled_ptr=nullptr;
+        for(int s=0;s<3;++s){
+            phone_wait_prefill_ring_slot(s);
+            if(ring[s].buf){
+                ggml_backend_buffer_free(ring[s].buf);
+                ring[s].buf=nullptr;
+            }
+            ring[s].base=nullptr;
+            ring[s].capacity=0;
+            ring[s].bank_items.clear();
         }
-        slots.fill(-1);
-        int slot=0;
-        for(size_t id=0;id<missing.size();++id)if(missing[id])slots[id]=slot++;
+        if(pending){dispatch_release(pending);pending=nullptr;}
+    }
+    bool ensure_slot(ggml_backend_t backend,int s,size_t needed){
+        if(s<0 || s>=3 || !backend)return false;
+        auto &rs=ring[s];
+        if(needed<=rs.capacity && rs.buf && rs.base)return true;
+        phone_wait_prefill_ring_slot(s);
+#if TARGET_OS_IOS
+        const size_t extra=needed>rs.capacity?(needed-rs.capacity):needed;
+        const uint64_t guard=getenv("PHONE_PREFILL_LAYER_ARCHIVE")?(960ULL<<20):(800ULL<<20);
+        if(os_proc_available_memory()<extra+guard)return false;
+#endif
+        if(rs.buf){
+            ggml_backend_buffer_free(rs.buf);
+            rs.buf=nullptr;rs.base=nullptr;rs.capacity=0;
+        }
+        ggml_backend_buffer_type_t buft=ggml_backend_dev_buffer_type(ggml_backend_get_device(backend));
+        ggml_backend_buffer_t b=ggml_backend_buft_alloc_buffer(buft,needed);
+        if(!b)return false;
+        ggml_tensor dummy{};
+        dummy.buffer=b;
+        dummy.data=ggml_backend_buffer_get_base(b);
+        void *shared=phone_shared_prefill_dst(&dummy);
+        if(!shared){
+            ggml_backend_buffer_free(b);
+            return false;
+        }
+        rs.buf=b;
+        rs.base=static_cast<char *>(shared);
+        rs.capacity=needed;
+        return true;
+    }
+    void start_ring(ggml_backend_t backend,int s,const ggml_tensor *source,
+                    const std::array<bool,256> &desired,
+                    phone_router_state *bank_state,int bank_proj){
+        wait();
+        staged_slot=-1;
+        if(!backend || !source || source->ne[2]!=256 || s<0 || s>=3)return;
+        const size_t stride=source->nb[2];
+        const size_t total_bytes=256*stride;
+        if(!total_bytes || total_bytes>160ULL*1024*1024)return;
+        bool any=false;
+        for(bool v:desired)if(v){any=true;break;}
+        if(!any)return;
+        if(!ensure_slot(backend,s,total_bytes))return;
+        auto &rs=ring[s];
+        rs.weight=source;
+        rs.ready=desired;
+        rs.disk_mask=desired;
+        rs.bank_items.clear();
+        rs.slot_idx=s;
+        const bool short_prefill_experts=getenv("PHONE_SHORT_PREFILL_EXPERTS")!=nullptr || !getenv("PHONE_GPU_BANK");
+        if(bank_state && bank_proj>=0 && bank_proj<3 && (getenv("PHONE_PREFILL_REUSE_BANKS") || short_prefill_experts) &&
+           !bank_state->direct_weights && !bank_state->bank_peer && !bank_state->slot_owner.empty() &&
+           !(bank_proj==2 && bank_state->tiled_down) && !getenv("PHONE_DEFER_DOWN_ACTIVE")){
+            const auto *bank=bank_state->banks[bank_proj];
+            if(bank && source->type==bank->type && source->nb[1]==bank->nb[1]){
+                if(bank_state->seed_jobs)dispatch_group_wait(bank_state->seed_jobs,DISPATCH_TIME_FOREVER);
+                if(bank_state->pending)dispatch_group_wait(bank_state->pending,DISPATCH_TIME_FOREVER);
+                const size_t offset=(bank_proj==0 && bank_state->combined_gate_up)?stride:0;
+                rs.bank_items.reserve(64);
+                for(size_t expert=0;expert<256;++expert){
+                    if(!desired[expert])continue;
+                    const int slot=bank_state->id_slot[expert];
+                    if(slot<0 || size_t(slot)>=bank_state->slot_owner.size() || bank_state->slot_owner[slot]!=int(expert) || bank_state->loading[slot])continue;
+                    const char *cached=static_cast<const char *>(bank->data)+size_t(slot)*bank->nb[2]+offset;
+                    rs.bank_items.push_back({rs.base+expert*stride,cached});
+                    rs.disk_mask[expert]=false;
+                }
+            }
+        }
+        const char *read_env=getenv("PHONE_PREFILL_READ");
+        rs.n_lanes=std::clamp(read_env?atoi(read_env):6,1,8);
         if(!pending)pending=dispatch_group_create();
-        weight=source;
-        for(int i=0;i<4;++i){
-            lanes[i]={this,i};
-            dispatch_group_async_f(pending,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&lanes[i],[](void *arg){
-                const auto &work=*static_cast<lane *>(arg);
-                auto &reader=*work.reader;
-                const size_t stride=reader.weight->nb[2];
-                const int end=(work.index+1)*64;
-                for(int id=end-64;id<end;){
-                    const int slot=reader.slots[id];
-                    if(slot<0){++id;continue;}
+        staged_slot=s;
+        dispatch_group_async_f(pending,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&rs,[](void *arg){
+            auto &slot=*static_cast<ring_slot *>(arg);
+            phone_wait_prefill_ring_slot(slot.slot_idx);
+            dispatch_apply_f(size_t(slot.n_lanes),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&slot,[](void *opaque,size_t lane){
+                const auto &w=*static_cast<const ring_slot *>(opaque);
+                const size_t stride=w.weight->nb[2];
+                const size_t n_lanes=size_t(w.n_lanes);
+                const size_t b0=(w.bank_items.size()*lane)/n_lanes;
+                const size_t b1=(w.bank_items.size()*(lane+1))/n_lanes;
+                for(size_t i=b0;i<b1;++i){
+                    memcpy(w.bank_items[i].d,w.bank_items[i].s,stride);
+                }
+                const int e0=int((256*lane)/n_lanes);
+                const int e1=int((256*(lane+1))/n_lanes);
+                const char *src_base=static_cast<const char *>(w.weight->data);
+                for(int id=e0;id<e1;){
+                    if(!w.disk_mask[id]){++id;continue;}
                     int length=1;
-                    while(length<4 && id+length<end && reader.slots[id+length]==slot+length)++length;
-                    const char *src=static_cast<const char *>(reader.weight->data)+id*stride;
-                    GGML_ASSERT(phone_read_into_slot(src,reader.bytes.get()+slot*stride,length*stride));
+                    while(length<16 && id+length<e1 && w.disk_mask[id+length])++length;
+                    GGML_ASSERT(phone_read_into_slot(src_base+size_t(id)*stride,w.base+size_t(id)*stride,size_t(length)*stride));
                     id+=length;
                 }
             });
-        }
+        });
     }
-    void consume(const ggml_tensor *source,char *dst,std::vector<bool> &missing){
-        if(weight!=source)return;
+    void start_host(const ggml_tensor *source,const std::array<bool,256> &desired,
+                    phone_router_state *bank_state,int bank_proj){
         wait();
+        host_weight=nullptr;
+        if(!source || source->ne[2]!=256)return;
         const size_t stride=source->nb[2];
-        for(size_t id=0;id<missing.size();++id){
-            if(missing[id] && slots[id]>=0){
-                memcpy(dst+id*stride,bytes.get()+slots[id]*stride,stride);
-                missing[id]=false;
+        const size_t total_bytes=256*stride;
+        if(!total_bytes || total_bytes>160ULL*1024*1024)return;
+        host_ready=desired;
+        const bool short_prefill_experts=getenv("PHONE_SHORT_PREFILL_EXPERTS")!=nullptr || !getenv("PHONE_GPU_BANK");
+        if(bank_state && bank_proj>=0 && bank_proj<3 && (getenv("PHONE_PREFILL_REUSE_BANKS") || short_prefill_experts) &&
+           !bank_state->direct_weights && !bank_state->bank_peer && !bank_state->slot_owner.empty() &&
+           !(bank_proj==2 && bank_state->tiled_down) && !getenv("PHONE_DEFER_DOWN_ACTIVE")){
+            const auto *bank=bank_state->banks[bank_proj];
+            if(bank && source->type==bank->type && source->nb[1]==bank->nb[1]){
+                for(size_t expert=0;expert<256;++expert){
+                    if(!host_ready[expert])continue;
+                    const int slot=bank_state->id_slot[expert];
+                    if(slot>=0 && size_t(slot)<bank_state->slot_owner.size() &&
+                       bank_state->slot_owner[slot]==int(expert) && !bank_state->loading[slot]){
+                        host_ready[expert]=false;
+                    }
+                }
             }
         }
+        bool any=false;
+        for(bool v:host_ready)if(v){any=true;break;}
+        if(!any)return;
+        if(total_bytes>host_cap || !host_buf){
+            host_buf=std::make_unique<uint8_t[]>(total_bytes);
+            host_cap=total_bytes;
+        }
+        host_weight=source;
+        const char *read_env=getenv("PHONE_PREFILL_READ");
+        host_lanes=std::clamp(read_env?atoi(read_env):6,1,8);
+        if(!pending)pending=dispatch_group_create();
+        dispatch_group_async_f(pending,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),this,[](void *arg){
+            auto &self=*static_cast<prefill_read_ahead *>(arg);
+            dispatch_apply_f(size_t(self.host_lanes),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&self,[](void *opaque,size_t lane){
+                const auto &r=*static_cast<const prefill_read_ahead *>(opaque);
+                const size_t stride=r.host_weight->nb[2];
+                const int e0=int((256*lane)/size_t(r.host_lanes));
+                const int e1=int((256*(lane+1))/size_t(r.host_lanes));
+                const char *src_base=static_cast<const char *>(r.host_weight->data);
+                char *dst_base=reinterpret_cast<char *>(r.host_buf.get());
+                for(int id=e0;id<e1;){
+                    if(!r.host_ready[id]){++id;continue;}
+                    int length=1;
+                    while(length<16 && id+length<e1 && r.host_ready[id+length])++length;
+                    GGML_ASSERT(phone_read_into_slot(src_base+size_t(id)*stride,dst_base+size_t(id)*stride,size_t(length)*stride));
+                    id+=length;
+                }
+            });
+        });
+    }
+    void consume_host(const ggml_tensor *source,char *output,std::vector<bool> &remaining){
+        if(!host_weight)return;
+        wait();
+        const bool match=(host_weight==source && host_buf!=nullptr);
+        host_weight=nullptr;
+        if(!match || !output)return;
+        std::vector<int> hits;
+        hits.reserve(128);
+        for(size_t e=0;e<remaining.size() && e<256;++e){
+            if(remaining[e] && host_ready[e]){
+                hits.push_back(int(e));
+                remaining[e]=false;
+            }
+        }
+        if(hits.empty())return;
+        const size_t stride=source->nb[2];
+        const char *staged=reinterpret_cast<const char *>(host_buf.get());
+        if(hits.size()>=12){
+            struct host_copy_ctx { const int *ids; size_t count; const char *src; char *dst; size_t stride; size_t lanes; };
+            const size_t lanes=std::min<size_t>(4,hits.size());
+            host_copy_ctx ctx{hits.data(),hits.size(),staged,output,stride,lanes};
+            dispatch_apply_f(lanes,dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),&ctx,[](void *opaque,size_t lane){
+                const auto &c=*static_cast<const host_copy_ctx *>(opaque);
+                const size_t b0=(c.count*lane)/c.lanes;
+                const size_t b1=(c.count*(lane+1))/c.lanes;
+                for(size_t i=b0;i<b1;++i){
+                    const size_t off=size_t(c.ids[i])*c.stride;
+                    memcpy(c.dst+off,c.src+off,c.stride);
+                }
+            });
+        }else{
+            for(int id:hits){
+                const size_t off=size_t(id)*stride;
+                memcpy(output+off,staged+off,stride);
+            }
+        }
+    }
+    void start_next(ggml_backend_t backend,int s,const ggml_tensor *source,
+                    const std::array<bool,256> &desired,
+                    phone_router_state *bank_state,int bank_proj){
+        if(phone_use_wired_prefill_ring())start_ring(backend,s,source,desired,bank_state,bank_proj);
+        else start_host(source,desired,bank_state,bank_proj);
     }
 };
 static prefill_read_ahead prefill_reader;
 void phone_trim_prefill_reads(){prefill_reader.reset();}
-bool phone_prefill_read(ggml_backend_t backend,const ggml_tensor *src,ggml_tensor *dst,const std::vector<bool>&used){
+extern "C" void millie_flash_trim_prefill_reads(){prefill_reader.reset();}
+static std::array<bool,256> phone_next_gate_seed_rows(int layer_idx){
+    std::array<bool,256> rows{};
+    if(getenv("PHONE_FLASH_ROUTER") && layer_idx>=1 && layer_idx<40){
+        const int cap=flash_preview::resident_count(getenv("PHONE_RESIDENT64")?64:(getenv("PHONE_RESIDENT16")?16:32));
+        const int n_seeds=std::clamp(cap,1,64);
+        std::array<uint8_t,64> seeds{};
+        phone_flash_layer_seeds(layer_idx,seeds.data(),n_seeds);
+        for(int i=0;i<n_seeds;++i)rows[seeds[i]]=true;
+    }else{
+        rows.fill(true);
+    }
+    return rows;
+}
+void phone_kickoff_layer1_prefill_read(ggml_backend_t backend,const llama_model *model){
+    if(!backend || !model || model->layers.size()<=1 || phone_sources.empty() || getenv("PHONE_PREFILL_MTLIO"))return;
+    if(ggml_backend_dev_type(ggml_backend_get_device(backend))!=GGML_BACKEND_DEVICE_TYPE_GPU)return;
+    const bool short_prefill_experts=getenv("PHONE_SHORT_PREFILL_EXPERTS")!=nullptr || !getenv("PHONE_GPU_BANK");
+    if(!getenv("PHONE_PREFILL_READ_AHEAD") && !short_prefill_experts)return;
+    const auto *next_gate=model->layers[1].ffn_gate_exps;
+    if(!next_gate || next_gate->ne[2]!=256)return;
+    const auto seed_rows=phone_next_gate_seed_rows(1);
+    phone_router_state *ns=phone_router_layers.size()>1?&phone_router_layers[1]:nullptr;
+    prefill_reader.start_next(backend,0,next_gate,seed_rows,ns,1);
+}
+bool phone_prefill_read(ggml_backend_t backend,const llama_model *model,const ggml_tensor *src,ggml_tensor *dst,const std::vector<bool>&used,int64_t n_tokens){
     if(phone_sources.empty() || ggml_backend_dev_type(ggml_backend_get_device(backend))!=GGML_BACKEND_DEVICE_TYPE_GPU)return false;
+    phone_bind_prefill_ring_buffer(nullptr,nullptr,-1);
     auto *output=static_cast<char *>(phone_shared_prefill_dst(dst));
     if(!output && !getenv("PHONE_PREFILL_MTLIO"))return false;
-    ggml_backend_synchronize(backend);
+    const bool prof_io=getenv("PHONE_PREFILL_IO_PROFILE")!=nullptr;
+    const int64_t t_io0=prof_io?ggml_time_us():0;
     struct range {size_t start,size;};
     phone_router_state *resident_state=nullptr;
     int resident_projection=-1;
-    std::vector<bool> remaining=used;
-    if(output && getenv("PHONE_PREFILL_REUSE_BANKS")){
+    const bool short_prefill_experts=getenv("PHONE_SHORT_PREFILL_EXPERTS")!=nullptr || !getenv("PHONE_GPU_BANK");
+    if(output && (getenv("PHONE_PREFILL_REUSE_BANKS") || short_prefill_experts)){
         for(auto &state:phone_router_layers){
             auto it=std::find(state.weights.begin(),state.weights.end(),src);
             if(it==state.weights.end() || state.direct_weights || state.bank_peer || state.slot_owner.empty())continue;
@@ -1225,27 +1510,150 @@ bool phone_prefill_read(ggml_backend_t backend,const ggml_tensor *src,ggml_tenso
             if(state.pending)dispatch_group_wait(state.pending,DISPATCH_TIME_FOREVER);
             resident_state=&state;
             resident_projection=int(projection);
-            const size_t offset=projection==0 && state.combined_gate_up?src->nb[2]:0;
-            for(size_t expert=0;expert<used.size();++expert){
-                if(!used[expert])continue;
-                const int slot=state.id_slot[expert];
-                if(slot<0 || size_t(slot)>=state.slot_owner.size() || state.slot_owner[slot]!=int(expert) || state.loading[slot])continue;
-                const char *cached=static_cast<const char *>(bank->data)+size_t(slot)*bank->nb[2]+offset;
-                memcpy(output+expert*src->nb[2],cached,src->nb[2]);
-                remaining[expert]=false;
-            }
             break;
         }
     }
-    const bool overlap=resident_state && output && getenv("PHONE_PREFILL_READ_AHEAD") && !getenv("PHONE_PREFILL_MTLIO");
-    std::vector<bool> down_rows;
-    if(overlap && resident_projection==0)down_rows=remaining;
-    if(overlap)prefill_reader.consume(src,output,remaining);
+    int cur_layer=resident_state?resident_state->index:-1;
+    int layer_projection=resident_projection;
+    const ggml_tensor *next_up=resident_state?resident_state->weights[0]:nullptr;
+    const ggml_tensor *next_down=resident_state?resident_state->weights[2]:nullptr;
+    if((layer_projection<0 || cur_layer<0) && model && src->name[0]){
+        int il=-1;
+        if(sscanf(src->name,"blk.%d.",&il)==1 && il>=0 && size_t(il)<model->layers.size()){
+            cur_layer=il;
+            if(layer_projection<0){
+                const auto &ml=model->layers[il];
+                if(src==ml.ffn_gate_exps){layer_projection=1;next_up=ml.ffn_up_exps;}
+                else if(src==ml.ffn_up_exps){layer_projection=0;next_down=ml.ffn_down_exps;}
+                else if(src==ml.ffn_down_exps){layer_projection=2;}
+            }
+        }
+    }
+    const bool overlap=(layer_projection>=0) && output && (getenv("PHONE_PREFILL_READ_AHEAD") || short_prefill_experts) && !getenv("PHONE_PREFILL_MTLIO");
+    const char *read_threads_env=getenv("PHONE_PREFILL_READ");
+    const size_t threads=std::clamp(read_threads_env?atoi(read_threads_env):6,1,12);
+
+    // Fast path: ping-pong ring hit (already staged in background while GPU ran previous split;
+    // zero CPU-GPU synchronize and zero consume memcpy).
+    if(overlap && prefill_reader.staged_slot>=0 && prefill_reader.ring[prefill_reader.staged_slot].weight==src){
+        const int s=prefill_reader.staged_slot;
+        prefill_reader.wait();
+        prefill_reader.staged_slot=-1;
+        auto &rs=prefill_reader.ring[s];
+        rs.weight=nullptr;
+        const int64_t t_after_consume=prof_io?ggml_time_us():0;
+        std::vector<bool> remaining(used.size(),false);
+        for(size_t e=0;e<used.size() && e<256;++e){
+            if(used[e] && !rs.ready[e])remaining[e]=true;
+        }
+        if(resident_state){
+            if(resident_state->pending)dispatch_group_wait(resident_state->pending,DISPATCH_TIME_FOREVER);
+            const auto *bank=resident_state->banks[resident_projection];
+            const size_t offset=(resident_projection==0 && resident_state->combined_gate_up)?src->nb[2]:0;
+            for(size_t e=0;e<remaining.size();++e){
+                if(!remaining[e])continue;
+                const int slot=resident_state->id_slot[e];
+                if(slot<0 || size_t(slot)>=resident_state->slot_owner.size() || resident_state->slot_owner[slot]!=int(e) || resident_state->loading[slot])continue;
+                memcpy(rs.base+e*src->nb[2],static_cast<const char *>(bank->data)+size_t(slot)*bank->nb[2]+offset,src->nb[2]);
+                remaining[e]=false;
+            }
+        }
+        std::vector<range> ranges;
+        for(size_t e=0;e<remaining.size();){
+            if(!remaining[e]){++e;continue;}
+            size_t start=e++;
+            while(e<remaining.size() && remaining[e] && e-start<16)++e;
+            ranges.push_back({start*src->nb[2],(e-start)*src->nb[2]});
+        }
+        if(!ranges.empty()){
+            struct work {const std::vector<range> &ranges;const char *source;char *output;size_t threads;};
+            work payload{ranges,static_cast<const char *>(src->data),rs.base,threads};
+            dispatch_apply_f(std::min(threads,ranges.size()),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&payload,[](void *opaque,size_t thread){
+                const auto &w=*static_cast<work *>(opaque);
+                const size_t active_threads=std::min(w.threads,w.ranges.size());
+                for(size_t j=thread;j<w.ranges.size();j+=active_threads){
+                    const auto &r=w.ranges[j];
+                    GGML_ASSERT(phone_read_into_slot(w.source+r.start,w.output+r.start,r.size));
+                }
+            });
+        }
+        const int64_t t_after_read=prof_io?ggml_time_us():0;
+        if(resident_state)phone_refresh_prefill_bank(*resident_state,resident_projection,src,rs.base,used);
+        phone_bind_prefill_ring_buffer(dst,rs.buf,s);
+        phone_last_prefilled_dst=dst;
+        phone_last_prefilled_ptr=rs.base;
+        const int next_slot=(s+1)%3;
+        std::array<bool,256> used_arr{};
+        for(size_t e=0;e<used.size() && e<256;++e)used_arr[e]=used[e];
+        if(layer_projection==1 && next_up){
+            prefill_reader.start_ring(backend,next_slot,next_up,used_arr,resident_state,0);
+        }else if(layer_projection==0 && next_down){
+            prefill_reader.start_ring(backend,next_slot,next_down,used_arr,
+                (resident_state && !resident_state->tiled_down)?resident_state:nullptr,2);
+        }else if(layer_projection==2 && model && cur_layer>=1 && size_t(cur_layer+1)<model->layers.size()){
+            const auto *next_gate=model->layers[cur_layer+1].ffn_gate_exps;
+            if(next_gate && n_tokens>=16){
+                const auto seed_rows=phone_next_gate_seed_rows(cur_layer+1);
+                phone_router_state *ns=size_t(cur_layer+1)<phone_router_layers.size()?&phone_router_layers[cur_layer+1]:nullptr;
+                prefill_reader.start_ring(backend,next_slot,next_gate,seed_rows,ns,1);
+            }
+        }
+        if(prof_io){
+            static uint64_t ring_hits=0,wait_us=0,fixup_us=0,refresh_us=0;
+            const int64_t t_end=ggml_time_us();
+            wait_us+=t_after_consume-t_io0;
+            fixup_us+=t_after_read-t_after_consume;
+            refresh_us+=t_end-t_after_read;
+            if(++ring_hits%117==0){
+                printf("prefill_ring_profile hits=%llu wait_ms=%.1f fixup_ms=%.1f refresh_ms=%.1f\n",
+                       (unsigned long long)ring_hits,wait_us/1000.0,fixup_us/1000.0,refresh_us/1000.0);
+            }
+        }
+        return true;
+    }
+
+    // Fallback / unwired host read-ahead / initial un-staged projection:
+    if(phone_use_wired_prefill_ring() || !overlap)prefill_reader.cancel();
+    ggml_backend_synchronize(backend);
+    const int64_t t_sync=prof_io?ggml_time_us():0;
+    std::vector<bool> remaining=used;
+    if(resident_state){
+        if(resident_state->pending)dispatch_group_wait(resident_state->pending,DISPATCH_TIME_FOREVER);
+        const auto *bank=resident_state->banks[resident_projection];
+        const size_t offset=resident_projection==0 && resident_state->combined_gate_up?src->nb[2]:0;
+        struct copy_item { char * d; const char * s; };
+        std::vector<copy_item> bank_items;
+        bank_items.reserve(used.size());
+        for(size_t expert=0;expert<used.size();++expert){
+            if(!used[expert])continue;
+            const int slot=resident_state->id_slot[expert];
+            if(slot<0 || size_t(slot)>=resident_state->slot_owner.size() || resident_state->slot_owner[slot]!=int(expert) || resident_state->loading[slot])continue;
+            const char *cached=static_cast<const char *>(bank->data)+size_t(slot)*bank->nb[2]+offset;
+            bank_items.push_back({output+expert*src->nb[2], cached});
+            remaining[expert]=false;
+        }
+        if(bank_items.size()>=16 && !getenv("PHONE_PREFILL_LAYER_ARCHIVE")){
+            struct copy_ctx { const copy_item * items; size_t count; size_t stride; size_t lanes; };
+            const size_t lanes=std::min<size_t>(4,bank_items.size());
+            copy_ctx ctx{bank_items.data(),bank_items.size(),src->nb[2],lanes};
+            dispatch_apply_f(lanes,dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),&ctx,[](void *opaque,size_t lane){
+                const auto &c=*static_cast<const copy_ctx *>(opaque);
+                const size_t begin=(c.count*lane)/c.lanes;
+                const size_t end=(c.count*(lane+1))/c.lanes;
+                for(size_t i=begin;i<end;++i)memcpy(c.items[i].d,c.items[i].s,c.stride);
+            });
+        }else{
+            for(const auto &it:bank_items)memcpy(it.d,it.s,src->nb[2]);
+        }
+    }
+    const int64_t t_before_consume=prof_io?ggml_time_us():0;
+    if(!phone_use_wired_prefill_ring())prefill_reader.consume_host(src,output,remaining);
+    const int64_t t_after_consume=prof_io?ggml_time_us():0;
     std::vector<range> ranges;
     for(size_t e=0;e<remaining.size();){
         if(!remaining[e]){++e;continue;}
         size_t start=e++;
-        while(e<remaining.size() && remaining[e] && e-start<4)++e;
+        while(e<remaining.size() && remaining[e] && e-start<16)++e;
         ranges.push_back({start*src->nb[2],(e-start)*src->nb[2]});
     }
     if(getenv("PHONE_PREFILL_MTLIO")){
@@ -1266,18 +1674,51 @@ bool phone_prefill_read(ggml_backend_t backend,const ggml_tensor *src,ggml_tenso
         return false;
     }
     struct work {const std::vector<range> &ranges;const char *source;char *output;size_t threads;};
-    const size_t threads=std::clamp(atoi(getenv("PHONE_PREFILL_READ")),1,12);
     work payload{ranges,static_cast<const char *>(src->data),output,threads};
-    dispatch_apply_f(threads,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&payload,[](void *opaque,size_t thread){
-        const auto &w=*static_cast<work *>(opaque);
-        for(size_t j=thread;j<w.ranges.size();j+=w.threads){
-            const auto &r=w.ranges[j];
-            GGML_ASSERT(phone_read_into_slot(w.source+r.start,w.output+r.start,r.size));
-        }
-    });
-    if(overlap && resident_projection==1)prefill_reader.start(resident_state->weights[0],remaining);
-    if(overlap && resident_projection==0)prefill_reader.start(resident_state->weights[2],down_rows);
+    if(!ranges.empty()){
+        dispatch_apply_f(std::min(threads,ranges.size()),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&payload,[](void *opaque,size_t thread){
+            const auto &w=*static_cast<work *>(opaque);
+            const size_t active_threads=std::min(w.threads,w.ranges.size());
+            for(size_t j=thread;j<w.ranges.size();j+=active_threads){
+                const auto &r=w.ranges[j];
+                GGML_ASSERT(phone_read_into_slot(w.source+r.start,w.output+r.start,r.size));
+            }
+        });
+    }
+    const int64_t t_after_read=prof_io?ggml_time_us():0;
     if(resident_state)phone_refresh_prefill_bank(*resident_state,resident_projection,src,output,used);
+    phone_last_prefilled_dst=dst;
+    phone_last_prefilled_ptr=output;
+    if(overlap){
+        std::array<bool,256> used_arr{};
+        for(size_t e=0;e<used.size() && e<256;++e)used_arr[e]=used[e];
+        if(layer_projection==1 && next_up){
+            prefill_reader.start_next(backend,0,next_up,used_arr,resident_state,0);
+        }else if(layer_projection==0 && next_down){
+            prefill_reader.start_next(backend,0,next_down,used_arr,
+                (resident_state && !resident_state->tiled_down)?resident_state:nullptr,2);
+        }else if(layer_projection==2 && model && cur_layer>=1 && size_t(cur_layer+1)<model->layers.size()){
+            const auto *next_gate=model->layers[cur_layer+1].ffn_gate_exps;
+            if(next_gate && n_tokens>=16){
+                const auto seed_rows=phone_next_gate_seed_rows(cur_layer+1);
+                phone_router_state *ns=size_t(cur_layer+1)<phone_router_layers.size()?&phone_router_layers[cur_layer+1]:nullptr;
+                prefill_reader.start_next(backend,0,next_gate,seed_rows,ns,1);
+            }
+        }
+    }
+    if(prof_io){
+        static uint64_t calls=0,sync_us=0,bank_reuse_us=0,consume_us=0,direct_us=0,refresh_us=0;
+        const int64_t t_end=ggml_time_us();
+        sync_us+=t_sync-t_io0;
+        bank_reuse_us+=t_before_consume-t_sync;
+        consume_us+=t_after_consume-t_before_consume;
+        direct_us+=t_after_read-t_after_consume;
+        refresh_us+=t_end-t_after_read;
+        if(++calls%39==0){
+            printf("prefill_io_profile calls=%llu sync_ms=%.1f bank_reuse_ms=%.1f consume_ms=%.1f direct_read_ms=%.1f refresh_ms=%.1f\n",
+                   (unsigned long long)calls,sync_us/1000.0,bank_reuse_us/1000.0,consume_us/1000.0,direct_us/1000.0,refresh_us/1000.0);
+        }
+    }
     static bool logged=false;
     if(!logged){logged=true;printf("prefill_direct_read_threads=%zu\n",threads);}
     return true;
@@ -2155,6 +2596,40 @@ extern "C" void millie_flash_release_banks(){
     millie_flash_drop_retained_expert_banks();
 }
 extern "C" void millie_flash_finish_request(){release_flash_banks(true);}
+extern "C" void millie_flash_prepare_bank_upgrade(){
+    phone_trim_prefill_reads();
+    dispatch_group_wait(phone_reads,DISPATCH_TIME_FOREVER);
+    for(auto &layer:phone_router_layers){
+        phone_wait_seed(layer);
+        auto release_group=[](dispatch_group_t group){
+            if(group){dispatch_group_wait(group,DISPATCH_TIME_FOREVER);dispatch_release(group);}
+        };
+        release_group(layer.pending);
+        release_group(layer.gate_reads);
+        for(auto group:layer.slot_groups)release_group(group);
+        for(auto group:layer.gate_slots)release_group(group);
+        layer.pinned_ranges.clear();
+        if(layer.index>0 && layer.index<int(upgrade_donor_experts.size()) &&
+           layer.bank_buffer && layer.combined_gate_up && !layer.tiled_down &&
+           !layer.interleaved_gate && !layer.major_down && !layer.bank_peer &&
+           !layer.prefill_loaded_projections && !layer.edge_sources[0] && !layer.page_down_storage){
+            auto &donor=upgrade_donor_experts[layer.index];
+            donor.buffer.reset(layer.bank_buffer);layer.bank_buffer=nullptr;
+            donor.context.reset(layer.bank_context);layer.bank_context=nullptr;
+            donor.banks=layer.banks;donor.combined=layer.combined_gate_up;donor.weights=layer.weights;
+            donor.owners=std::move(layer.slot_owner);
+            for(size_t slot=0;slot<donor.owners.size();++slot){
+                if(layer.unfetched_down[slot])donor.owners[slot]=-1;
+            }
+        }
+        if(layer.bank_buffer){
+            if(layer.bank_peer)layer.bank_peer->bank_buffer=nullptr;
+            ggml_backend_buffer_free(layer.bank_buffer);
+        }
+        if(layer.bank_context)ggml_free(layer.bank_context);
+        layer=phone_router_state{};
+    }
+}
 extern "C" void phone_archive_io_release(void *);
 extern "C" void millie_flash_close_weight_sources(){
     millie_flash_drop_retained_expert_banks();
@@ -2742,7 +3217,14 @@ static void phone_predict_rows(void *ptr,const float *forecast,int rows){
         extern void flash_resident_mask(int,const float *,unsigned *);
         std::array<uint8_t,256> needed{};std::array<int,256> ids{};
         state.nominated_at.resize(256);
+        state.late_gate_async=false;
         state.incoming_slots.fill(0);
+        if(state.wait_one_slot){
+            for(size_t s=0;s<state.slot_owner.size() && s<state.slot_groups.size();++s){
+                if(state.slot_groups[s] && dispatch_group_wait(state.slot_groups[s],DISPATCH_TIME_NOW)!=0)
+                    state.incoming_slots[s]=1;
+            }
+        }
         const bool early=getenv("PHONE_ROW_READ_AHEAD") && state.slot_owner.size()>=64 && rows>1;
         if(const char *mode=getenv("PHONE_FLASH_RETAIN"))phone_flash_retain(state,forecast,rows,atoi(mode));
         else if(state.victim_mode>=6){
@@ -2801,23 +3283,68 @@ static void phone_predict_rows(void *ptr,const float *forecast,int rows){
         }
         else if(getenv("PHONE_FLASH_PARTIAL_PREFETCH")){
             if(early)dispatch_group_wait(state.pending,DISPATCH_TIME_FOREVER);
-            // Fill slots from the highest forecast logits within each trained row mask.
-            // Actual routing still selects its eight winners from the entire logical mask.
-            std::array<int,64> keep{};
-            int count=0;
+            // Fill slots from the highest forecast logits within each trained row mask,
+            // while protecting already-resident runner-up candidates from eviction and
+            // prefetching up to two near-tie boundary misses per layer.
+            std::array<int,64> fetch{};
+            std::array<uint8_t,256> protect{};
+            std::array<std::array<int,14>,8> row_top{};
+            std::array<int,8> row_top_n{};
+            int fetch_count=0,protected_count=0;
+            const int bank_slots=int(state.slot_owner.size());
+            GGML_ASSERT(rows<=int(row_top.size()));
             for(int r=0;r<rows;++r){
                 const auto &mask=state.allowed_rows[r];
                 const float *logits=forecast+r*256;
                 std::array<int,256> rank;
-                std::iota(rank.begin(),rank.end(),0);
-                auto end=std::remove_if(rank.begin(),rank.end(),[&](int e){return !mask[e];});
-                std::partial_sort(rank.begin(),rank.begin()+8,end,[&](int a,int b){
+                int m=0;
+                for(int e=0;e<256;++e)if(mask[e])rank[m++]=e;
+                const int k_sort=std::min(14,m);
+                std::partial_sort(rank.begin(),rank.begin()+k_sort,rank.begin()+m,[&](int a,int b){
                     return logits[a]!=logits[b]?logits[a]>logits[b]:a<b;
                 });
-                for(int j=0;j<8;++j)if(std::find(keep.begin(),keep.begin()+count,rank[j])==keep.begin()+count)keep[count++]=rank[j];
+                row_top_n[r]=k_sort;
+                for(int j=0;j<k_sort;++j)row_top[r][j]=rank[j];
+                const int k_req=std::min(8,k_sort);
+                for(int j=0;j<k_req;++j){
+                    const int e=rank[j];
+                    if(!protect[e]){
+                        protect[e]=1;
+                        ++protected_count;
+                        fetch[fetch_count++]=e;
+                    }
+                }
             }
-            if(count<=int(state.slot_owner.size()))for(int j=0;j<count;++j)if(state.id_slot[keep[j]]<0){
-                ++state.reads;phone_schedule_slot(state,keep[j],keep.data(),count);
+            const int max_protect=std::max(fetch_count,bank_slots-4);
+            int base_misses=0;
+            for(int j=0;j<fetch_count;++j)base_misses+=(state.id_slot[fetch[j]]<0);
+            const int max_extra=(bank_slots<64 && state.wait_one_slot)?std::max(1,3-base_misses):1;
+            const int max_extra_rank=(bank_slots<64 && state.wait_one_slot)?9:8;
+            const float extra_margin=(bank_slots<64 && state.wait_one_slot)?0.22f:0.12f;
+            int extra_misses=0;
+            for(int j=8;j<14 && protected_count<max_protect;++j){
+                for(int r=0;r<rows && protected_count<max_protect;++r){
+                    if(j>=row_top_n[r])continue;
+                    const int e=row_top[r][j];
+                    if(protect[e])continue;
+                    if(state.id_slot[e]>=0){
+                        protect[e]=1;
+                        ++protected_count;
+                    }else if(j<=max_extra_rank && extra_misses<max_extra && fetch_count<int(fetch.size()) && row_top_n[r]>=8){
+                        const float *logits=forecast+r*256;
+                        if(logits[e]>=logits[row_top[r][7]]-extra_margin){
+                            protect[e]=1;
+                            ++protected_count;
+                            fetch[fetch_count++]=e;
+                            ++extra_misses;
+                        }
+                    }
+                }
+            }
+            if(fetch_count<=bank_slots)for(int j=0;j<fetch_count;++j)if(state.id_slot[fetch[j]]<0){
+                ++state.reads;
+                int slot=phone_schedule_slot(state,fetch[j],fetch.data(),fetch_count,false,protect.data());
+                state.incoming_slots.at(slot)=1;
             }
         }
         if(frontier){
@@ -3049,20 +3576,22 @@ static void phone_predict_rows(void *ptr,const float *forecast,int rows){
 }
 static bool phone_wait_required(phone_router_state &s,bool gate,bool wait){
     auto deadline=wait?DISPATCH_TIME_FOREVER:DISPATCH_TIME_NOW;
-    if(!s.phase_winners)return dispatch_group_wait(gate && s.gate_reads?s.gate_reads:s.pending,deadline)==0;
+    if(!s.phase_winners && !s.late_gate_async)return dispatch_group_wait(gate && s.gate_reads?s.gate_reads:s.pending,deadline)==0;
     for(int j=0;j<s.required_count;++j){
         int slot=s.required_slots[j];
-        auto group=gate?s.gate_slots[slot]:s.slot_groups[slot];
+        auto group=(gate && s.gate_reads)?s.gate_slots[slot]:s.slot_groups[slot];
         if(group && dispatch_group_wait(group,deadline)!=0)return false;
     }
     return true;
 }
-static void phone_select_rows(phone_router_state &state,const float *scores,int32_t *maps,int rows){
+static void phone_select_rows(phone_router_state &state,const float *scores,int32_t *maps,int rows,bool async_late_gate=false){
+    state.late_gate_async=false;
     phone_wait_seed(state);
     if(state.direct_weights){
         for(int t=0;t<rows;++t)for(int e=0;e<256;++e){
             maps[t*256+e]=state.nominated_at.empty() || state.allowed_rows[t][e]?e:-1;
         }
+        if(async_late_gate)std::fill_n(maps+rows*256,256,0);
         state.finals+=rows;
         return;
     }
@@ -3131,7 +3660,19 @@ static void phone_select_rows(phone_router_state &state,const float *scores,int3
         const int e=unique[j],slot=slot_for[e];if(state.unfetched_down[slot])phone_issue_copy(state,e,slot,true);
     }
     if(state.collect_io){phone_io_flush(&state.io_batch,state.pending);state.collect_io=false;}
-    if(state.gate_reads){
+    const bool use_async_late = async_late_gate && state.wait_one_slot && !state.defer_down && !state.bank_peer;
+    if(use_async_late){
+        state.required_count=0;
+        std::fill_n(maps+rows*256,256,0);
+        for(int j=0;j<used;++j){
+            const int slot=slot_for[unique[j]];
+            if(state.slot_groups[slot] && dispatch_group_wait(state.slot_groups[slot],DISPATCH_TIME_NOW)!=0){
+                maps[rows*256+slot]=1;
+                state.required_slots[state.required_count++]=slot;
+            }
+        }
+        state.late_gate_async=true;
+    }else if(state.gate_reads){
         if(state.phase_winners){
             state.required_count=used;
             for(int j=0;j<used;++j)state.required_slots[j]=slot_for[unique[j]];
@@ -3145,7 +3686,10 @@ static void phone_select_rows(phone_router_state &state,const float *scores,int3
         }
         if(dispatch_group_wait(state.pending,DISPATCH_TIME_NOW))++state.continuing_reads;
     }else dispatch_group_wait(state.pending,DISPATCH_TIME_FOREVER);
-    state.wait_us+=ggml_time_us()-start;
+    if(!use_async_late){
+        state.wait_us+=ggml_time_us()-start;
+        if(async_late_gate)std::fill_n(maps+rows*256,256,0);
+    }
     if(state.next_advice && !state.nominated_at.empty()){
         // Warm source pages without assigning a staging slot or changing a route.
         const float *last=scores+(rows-1)*256;
@@ -3163,9 +3707,9 @@ static void phone_select_rows(phone_router_state &state,const float *scores,int3
         }
     }
     if (state.overlap_slot_reads) {
-        if(state.wait_winners || state.gate_reads){
+        if(use_async_late || state.wait_winners || state.gate_reads){
             for(size_t slot=0;slot<state.slot_owner.size();++slot){
-                if(state.issued_slots[slot] && !dispatch_group_wait(state.slot_groups[slot],DISPATCH_TIME_NOW))
+                if(state.issued_slots[slot] && (!state.slot_groups[slot] || !dispatch_group_wait(state.slot_groups[slot],DISPATCH_TIME_NOW)))
                     state.issued_slots[slot]=false;
             }
         }else state.issued_slots.fill(false);
@@ -3185,11 +3729,11 @@ static void phone_select_rows(phone_router_state &state,const float *scores,int3
 // Keep the physical weights for earlier rows alive while logical residency advances by one token.
 static void phone_publish_rows(void *ptr,const float *scores,int32_t *maps,int rows,int from_forecast) {
     auto &state=*static_cast<phone_router_state *>(ptr);
-    phone_route_scope traced(from_forecast?'F':'S',state.index);
+    phone_route_scope traced(from_forecast==1?'F':'S',state.index);
     GGML_ASSERT(rows>=1 && rows<=8 && state.slot_owner.size()<=128);
     if(state.select_after_routing){
-        GGML_ASSERT(!from_forecast);
-        phone_select_rows(state,scores,maps,rows);
+        GGML_ASSERT(from_forecast==0 || from_forecast==2);
+        phone_select_rows(state,scores,maps,rows,from_forecast==2);
     }else for(int row=0;row<rows;++row){
         const float *values=scores+256*row;
         int32_t *map=maps+256*row;
@@ -3242,6 +3786,7 @@ static void phone_publish_rows(void *ptr,const float *scores,int32_t *maps,int r
 // When every admissible expert is staged, the GPU can select the actual top eight itself.
 static int phone_complete_rows(void *ptr,int32_t *maps,int rows){
     auto &s=*static_cast<phone_router_state *>(ptr);
+    s.late_gate_async=false;
     if(s.nominated_at.empty() || rows>8)return 0;
     if(s.defer_down)for(size_t slot=0;slot<s.slot_owner.size();++slot){
         const int e=s.slot_owner[slot];
@@ -3361,7 +3906,7 @@ static int phone_incoming_count(void *ptr){
 }
 static void *phone_all_reads(void *ptr,int gate){
     auto &s=*static_cast<phone_router_state *>(ptr);
-    if(s.phase_winners)return nullptr;
+    if(s.phase_winners || s.late_gate_async)return nullptr;
     return (void *)(gate && s.gate_reads?s.gate_reads:s.pending);
 }
 static int phone_bank_ready(void *ptr){
