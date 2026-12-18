@@ -28,6 +28,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 #include <dispatch/dispatch.h>
 
@@ -94,6 +95,12 @@ size_t configuredHistoryWindow() {
     const char *setting = getenv("PHONE_HISTORY_WINDOW");
     const int parsed = setting ? atoi(setting) : 0;
     return parsed >= 2048 ? size_t(parsed) : defaultHistoryWindow;
+}
+
+// A tuning switch read as an integer, clamped to [low, high]. Unset or empty keeps the default.
+int switchValue(const char *name, int fallback, int low, int high) {
+    const char *setting = getenv(name);
+    return setting && *setting ? std::clamp(atoi(setting), low, high) : fallback;
 }
 
 // Macs with 24 GB or more keep the profile's expert slots on long prompts and
@@ -646,6 +653,22 @@ struct HotTurn {
         _prefillThreads=int(std::min<NSUInteger>(_ipadWidePrefill ? 8 : 6, NSProcessInfo.processInfo.activeProcessorCount));
         if (!_ipadWidePrefill) {
             env[@"PHONE_RBA_NARROW_GPU"]=@"1";
+        } else {
+            // These defaults were measured on the 12 GB iPad Pro M5 only. The same branch also covers
+            // 16 GB M-series iPads and the iOS app on Macs, which have more memory but have not been
+            // measured with them. Like every key in `env`, they replace a process environment value of
+            // the same name; set MILLIE_OVERRIDES in the profile to change them.
+            // With decode banks deferred, 4096-row live batches read each layer's experts half as often:
+            // 9-11% faster 8K-16K prefill on a 12 GB iPad Pro M5 for under 0.1 GB more peak memory.
+            env[@"PHONE_LIVE_PREFILL_ROWS"]=@"4096";
+            // Keep up to 32K tokens live: exact attention, no on-disk history and the full expert
+            // bank for decode. At 32K this cut decode rounds from 78 to 58 ms and prefill by 5%,
+            // for 0.45 to 0.6 GB more peak memory with 6.4 GB still available.
+            env[@"PHONE_HISTORY_WINDOW"]=@"32768";
+            // Resume follow-ups under 200 new tokens on the warm path. At 150 tokens the turn was
+            // 18-25% faster; at 300 and above the warm path's slower prefill cost more than its
+            // decode gain.
+            env[@"PHONE_HOT_TURN_MAX_TOKENS"]=@"200";
         }
     }
     if (_bf16Prefill && ram >= 9000000000ULL) {
@@ -1321,6 +1344,7 @@ struct HotTurn {
     }
     const size_t initialReuse=reused;
     const size_t baseLiveWindow=configuredHistoryWindow();
+    const size_t hotTurnMaxTokens=size_t(switchValue("PHONE_HOT_TURN_MAX_TOKENS",128,128,2048));
     std::unique_ptr<HotTurn> hotCandidate;
     {
         std::lock_guard<std::mutex> lock(_hotTurnMutex);
@@ -1328,7 +1352,8 @@ struct HotTurn {
     }
     if(hotCandidate && (stage || !generate || prefillOnly || verifying || cold || system || hasVision ||
        !chat.length || dest!=hotCandidate->chat || reused==0 || reused!=hotCandidate->tokens.size() ||
-       ids.size()<=reused || ids.size()-reused>=128 || benchmarkArchiveWidth || forceReplay ||
+       ids.size()<=reused || ids.size()-reused>=hotTurnMaxTokens ||
+       benchmarkArchiveWidth || forceReplay ||
        !std::equal(hotCandidate->tokens.begin(),hotCandidate->tokens.end(),ids.begin()))){
         hotCandidate.reset();
     }
@@ -1443,11 +1468,41 @@ struct HotTurn {
     // Preserve the narrow suffix for longer speculative replies. A wider suffix
     // gets the first token out sooner on short replies but can lower draft acceptance.
     const bool shortReply=!hasDraft || !savedDraft || forcePlainDecode || useLongRaw || prefillOnly || budget<=64;
-    const bool wideQ8Prefill=!hasVision && _wideQ8PrefillOptions && (explicitWide ||
-        (autoPrefill && (relativeArchive ? shortReply : uncachedTokens>=wideThreshold)));
     const int liveRowsInPrefix=earlyArchiveRows>=0 ? earlyArchiveRows :
         (reused>=minLayerPrefix ? millie_flash_prefix_live_rows(source.c_str(),reused) : -1);
     const bool prefixHasArchive=reused>0 && liveRowsInPrefix>=0 && size_t(liveRowsInPrefix)<reused;
+    const size_t maxTurnPos=size_t(std::min<int>(limit,int(ids.size())+budget));
+    // Whether the kept turn can take this request, apart from the prefill width and the rebind.
+    auto hotTurnFits=[&](const HotTurn &turn,size_t liveWindow,bool archiveWillBeUsed){
+        const bool thinkingOff=[request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue]==0;
+        const bool wantsDraftHere=!prefillOnly && !verifying && !forcePlainDecode && !useLongRaw && hasDraft && thinkingOff;
+        const bool fitsSeqCtx=turn.nCtx>=liveWindow+16 ||
+            (maxTurnPos>=turn.archivedTokens && maxTurnPos-turn.archivedTokens+16<=turn.nCtx);
+        const bool fitsDraftCtx=!turn.useDraft || maxTurnPos<=turn.draftNCtx || turn.draftNCtx>=2048;
+        const char *rbaBlocksEnv=getenv("PHONE_RBA_BLOCKS");
+        const int rbaCapBlocks=rbaBlocksEnv && atoi(rbaBlocksEnv)>0 ? std::clamp(atoi(rbaBlocksEnv),512,65536) : 16384;
+        const int minBankRecords=int(std::min<size_t>(rbaCapBlocks,std::max<size_t>(2048,(expectedTotalTokens+255)/4))+640);
+        const bool fitsArchiveBank=turn.stableArchiveRecords==0 || minBankRecords<=turn.stableArchiveRecords;
+        // A kept turn with the full bank cannot spill into the archive: at the window edge the
+        // archive buffers on top of that bank ran the GPU out of memory. The cold path takes 56 slots.
+        const bool bankFitsSpill=!archiveWillBeUsed || prefixHasArchive ||
+            (turn.slotPlan.empty() && turn.physicalSlots<=56);
+#if TARGET_OS_IOS
+        const bool enoughHeadroom=os_proc_available_memory()>=500'000'000ULL;
+#else
+        const bool enoughHeadroom=true;
+#endif
+        return !useLongRaw && wantsDraftHere==turn.useDraft && fitsSeqCtx && fitsDraftCtx &&
+            fitsArchiveBank && bankFitsSpill && enoughHeadroom;
+    };
+    // Drop a kept turn the warm path would refuse before choosing the prefill width, so the
+    // request keeps the wide prefill instead of stepping its new tokens through the decode graphs.
+    if(hotCandidate && !hotTurnFits(*hotCandidate,baseLiveWindow,prefixHasArchive || expectedTotalTokens>baseLiveWindow))
+        hotCandidate.reset();
+    // A turn the warm path can take steps its new tokens through the live decode graphs.
+    const bool warmCandidate=hotCandidate && autoPrefill && uncachedTokens<hotTurnMaxTokens;
+    const bool wideQ8Prefill=!hasVision && _wideQ8PrefillOptions && (explicitWide ||
+        (autoPrefill && !warmCandidate && (relativeArchive ? shortReply : uncachedTokens>=wideThreshold)));
     const bool compactArchive=wideQ8Prefill && liveRowsInPrefix>=0 && liveRowsInPrefix<2048 &&
         (prefixHasArchive || reused>=2048);
     // The forward loop ends a window at each cache checkpoint.
@@ -1503,27 +1558,8 @@ struct HotTurn {
     const bool archiveWillBeUsed=prefixHasArchive || (expectedTotalTokens>activeLiveWindow);
     bool resumeHot=false;
     if(hotCandidate){
-        const bool thinkingOff=[request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue]==0;
-        const bool wantsDraftHere=!prefillOnly && !verifying && !forcePlainDecode && !useLongRaw && hasDraft && thinkingOff;
-        const size_t maxTurnPos=size_t(std::min<int>(limit,int(ids.size())+budget));
-        const bool fitsSeqCtx=hotCandidate->nCtx>=activeLiveWindow+16 ||
-            (maxTurnPos>=hotCandidate->archivedTokens &&
-             maxTurnPos-hotCandidate->archivedTokens+16<=hotCandidate->nCtx);
-        const bool fitsDraftCtx=!hotCandidate->useDraft || maxTurnPos<=hotCandidate->draftNCtx ||
-            hotCandidate->draftNCtx>=2048;
-        const char *rbaBlocksEnv=getenv("PHONE_RBA_BLOCKS");
-        const int rbaCapBlocks=rbaBlocksEnv && atoi(rbaBlocksEnv)>0 ? std::clamp(atoi(rbaBlocksEnv),512,65536) : 16384;
-        const int minBankRecords=int(std::min<size_t>(rbaCapBlocks,std::max<size_t>(2048,(expectedTotalTokens+255)/4))+640);
-        const bool fitsArchiveBank=hotCandidate->stableArchiveRecords==0 ||
-            minBankRecords<=hotCandidate->stableArchiveRecords;
-#if TARGET_OS_IOS
-        const bool enoughHeadroom=os_proc_available_memory()>=500'000'000ULL;
-#else
-        const bool enoughHeadroom=true;
-#endif
-        if(!wideQ8Prefill && !wideArchive && !layerArchive && !useLongRaw &&
-           wantsDraftHere==hotCandidate->useDraft && fitsSeqCtx && fitsDraftCtx &&
-           fitsArchiveBank && enoughHeadroom &&
+        if(!wideQ8Prefill && !wideArchive && !layerArchive &&
+           hotTurnFits(*hotCandidate,activeLiveWindow,archiveWillBeUsed) &&
            millie_flash_rebind_working_dir(work.path.c_str(),int(reused),int(maxTurnPos))){
             resumeHot=true;
         }else{
@@ -1532,7 +1568,7 @@ struct HotTurn {
     }
     const bool canDeferDecodeBanks=layerArchive ||
         (!resumeHot && !verifying && !_compactExpertBanks && wideQ8Prefill &&
-         !prefixHasArchive && uncachedTokens>=2048);
+         !prefixHasArchive && uncachedTokens>=size_t(switchValue("PHONE_DEFER_BANKS_MIN_TOKENS",2048,128,2048)));
     const bool boundedLivePrefill=!canDeferDecodeBanks && !resumeHot && highMemoryArchiveProfile && is12GiBIos && wideQ8Prefill &&
         !prefixHasArchive && reused<activeLiveWindow && (stage || (autoPrefill && uncachedTokens>=2048));
     bool shortDraft=false;
@@ -1763,6 +1799,8 @@ struct HotTurn {
             NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30) &&
             liveHeadroom>=(deferDecodeBanks ? 4'800'000'000ULL : 5'500'000'000ULL)) {
         liveBatchLimit=2048;
+        // Wider batches read each layer's experts fewer times; only while decode banks are deferred.
+        if (deferDecodeBanks)liveBatchLimit=switchValue("PHONE_LIVE_PREFILL_ROWS",2048,2048,4096);
     }
 #else
     if (highMemoryMac() && wideQ8Prefill && !prefixHasArchive && uncachedTokens>size_t(liveBatchLimit)) {
@@ -1782,7 +1820,7 @@ struct HotTurn {
 #if defined(MILLIE_FLASH_BENCHMARK_REPLAY) && TARGET_OS_IOS
     if (NSNumber *rows=request[@"benchLivePrefillRows"]; rows && wideQ8Prefill && !wideArchive &&
             NSProcessInfo.processInfo.physicalMemory>=(11ULL<<30)) {
-        liveBatchLimit=std::clamp(rows.intValue,512,2048);
+        liveBatchLimit=std::clamp(rows.intValue,512,4096);
     }
 #endif
     const size_t requiredLive=liveRowsInPrefix>0 ? size_t(liveRowsInPrefix)+64 : 0;
@@ -1793,7 +1831,9 @@ struct HotTurn {
     const auto prefillWidth=uint32_t(std::clamp<size_t>(ids.size()-reused,5,std::max({size_t(5),liveRows,archiveRows})));
     cp.n_ctx=uint32_t(liveContextCap+96);cp.n_batch=widePrefill?prefillWidth:64;cp.n_ubatch=widePrefill?prefillWidth:5;cp.n_threads=4;cp.n_threads_batch=_prefillThreads;
     if (wideArchive)cp.n_ctx=uint32_t((compactArchive?std::max<int>(2048,liveRowsInPrefix):int(liveContextCap))+archivePrefillWidth+64);
-    if((_compactExpertBanks || rollback) && !prefixHasArchive){
+    // The iPad tier keeps a 32K live window, so turns without the draft are sized to fit as well
+    // instead of allocating the whole window up front (0.25-0.38 GB at 1k).
+    if((_compactExpertBanks || rollback || _ipadWidePrefill) && !prefixHasArchive){
         // The archive takes over at liveContextCap. A shorter bounded request needs only
         // its live tokens and one batch of padding in the KV allocation, plus headroom
         // so consecutive follow-up turns can reuse the hot live sequence in place.
@@ -1913,6 +1953,11 @@ struct HotTurn {
     uint64_t archiveLayerLoads=0;
     size_t archiveWindows=0;
     auto nextImage=images.begin();
+    // Optional pauses between prefill batches, so a long prompt runs below the GPU's sustained clock limit.
+    const int pauseMillis=switchValue("PHONE_PREFILL_PAUSE_MS",0,0,5000);
+    const int pauseEveryMillis=switchValue("PHONE_PREFILL_PAUSE_EVERY_MS",0,0,120000);
+    auto lastPause=Clock::now();
+    double pausedMillis=0;
     while(pos<int(ids.size()) && ![self stopRequested]){
         // Bound the archived query union and leave room for the four live tail rows.
         const bool wideBatch=wideArchive && int(ids.size())-pos>=minArchiveRows;
@@ -1995,6 +2040,15 @@ struct HotTurn {
             ++archiveWindows;
         }
         if(prefillProgress)prefillProgress(pos,wholePromptSize);
+        if(pauseMillis>0 && pos<int(ids.size()) && since(lastPause,Clock::now())>=pauseEveryMillis){
+            if(sequence.draft)llama_synchronize(draft.ctx);
+            llama_synchronize(sequence.ctx);
+            const auto pauseStart=Clock::now();
+            while(since(pauseStart,Clock::now())<pauseMillis && ![self stopRequested])
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min(50,pauseMillis)));
+            pausedMillis+=since(pauseStart,Clock::now());
+            lastPause=Clock::now();
+        }
     }
     if(sequence.draft)llama_synchronize(draft.ctx);
     llama_synchronize(sequence.ctx);
@@ -2047,7 +2101,8 @@ struct HotTurn {
         @"targetContext":@(since(contextStart,draftStart)),
         @"draftContext":@(since(draftStart,prefixStart)), @"openPrefix":@(since(prefixStart,seedStart)),
         @"startExpertSeeding":@(since(seedStart,forwardStart)), @"promptForward":@(since(forwardStart,prefillDone)),
-        @"archiveWindows":@(archiveWindows), @"archiveLayerLoads":@(archiveLayerLoads)
+        @"archiveWindows":@(archiveWindows), @"archiveLayerLoads":@(archiveLayerLoads),
+        @"pausedMillis":@(pausedMillis)
     };
     NSString *resolvedPrefill=widePrefill ? @"wide" : @"narrow";
     const uint64_t prefillRead=phone_pread_bytes()-readStart;
@@ -2476,6 +2531,8 @@ struct HotTurn {
              @"generatedTokens":generatedIds,
              @"physicalSlots":@(physicalSlots?atoi(physicalSlots):0),
              @"balancedDecodeBanks":@(getenv("PHONE_FLASH_BALANCED_DECODE_BANKS")!=nullptr),
+             @"resumedHot":@(resumeHot),@"deferredDecodeBanks":@(deferDecodeBanks),
+             @"liveBatchRows":@(liveBatchLimit),@"slotPlan":@(getenv("PHONE_FLASH_SLOT_PLAN")!=nullptr),
 #endif
              @"firstTokenMillis":@(firstToken?since(start,*firstToken):-1.0),
              @"decodeMillis":@(since(prefillDone,decodeDone)),
